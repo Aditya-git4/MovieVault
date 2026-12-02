@@ -6,10 +6,14 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.exoplayer.ExoPlayer
 import com.cinevault.app.domain.repository.LibraryRepository
 import com.cinevault.app.domain.repository.MovieRepository
+import com.cinevault.app.nativebridge.NativeBridge
 import com.cinevault.app.player.PlayerController
+import com.cinevault.app.player.StreamSessionHolder
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -17,7 +21,9 @@ class PlayerViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val playerController: PlayerController,
     private val movieRepository: MovieRepository,
-    private val libraryRepository: LibraryRepository
+    private val libraryRepository: LibraryRepository,
+    private val nativeBridge: NativeBridge,
+    private val streamSessionHolder: StreamSessionHolder
 ) : ViewModel() {
 
     private val movieId: String = checkNotNull(savedStateHandle["movieId"])
@@ -28,7 +34,13 @@ class PlayerViewModel @Inject constructor(
     fun getPlayer(): ExoPlayer = playerController.getOrCreatePlayer()
 
     fun startPlayback() {
-        playerController.playUrl(TEST_MEDIA_URL)
+        viewModelScope.launch {
+            val streamInfo = streamSessionHolder.consumePendingStream()
+                ?: withContext(Dispatchers.IO) {
+                    nativeBridge.resolveNative("test_id", "1080p", null)
+                }
+            playerController.play(streamInfo)
+        }
     }
 
     fun saveProgressAndRelease() {
@@ -50,10 +62,5 @@ class PlayerViewModel @Inject constructor(
     override fun onCleared() {
         super.onCleared()
         playerController.release()
-    }
-
-    companion object {
-        const val TEST_MEDIA_URL =
-            "https://storage.googleapis.com/exoplayer-test-media-0/BigBuckBunny_320x180.mp4"
     }
 }

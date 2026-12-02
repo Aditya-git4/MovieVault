@@ -21,7 +21,13 @@ android {
         vectorDrawables {
             useSupportLibrary = true
         }
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
+
+    sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
 
     buildTypes {
         release {
@@ -65,11 +71,11 @@ dependencies {
     implementation(libs.androidx.activity.compose)
 
     implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.ui)
-    implementation(libs.androidx.ui.graphics)
-    implementation(libs.androidx.ui.tooling.preview)
-    implementation(libs.androidx.material3)
-    implementation(libs.androidx.material.icons.extended)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
 
     // Hilt
@@ -92,5 +98,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
 
-    debugImplementation(libs.androidx.ui.tooling)
+    // JNA for UniFFI Rust bindings
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
+
+    debugImplementation(libs.androidx.compose.ui.tooling)
 }

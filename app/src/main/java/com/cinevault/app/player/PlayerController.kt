@@ -1,10 +1,19 @@
 package com.cinevault.app.player
 
 import android.content.Context
+import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.dash.DashMediaSource
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import com.cinevault.app.domain.model.StreamInfo
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,24 +57,43 @@ class PlayerController @Inject constructor(
         }
     }
 
+    @OptIn(UnstableApi::class)
     fun play(streamInfo: StreamInfo) {
         _errorMessage.value = null
         val player = getOrCreatePlayer()
-        val mediaItem = MediaItem.fromUri(streamInfo.streamUrl)
-        player.setMediaItem(mediaItem)
+
+        val requestProperties = buildMap {
+            putAll(streamInfo.headers)
+            if (streamInfo.cookies.isNotBlank()) {
+                put("Cookie", streamInfo.cookies)
+            }
+        }
+
+        val dataSourceFactory = DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(requestProperties)
+            .setAllowCrossProtocolRedirects(true)
+
+        val subtitleConfigs = streamInfo.subtitles.map { subtitle ->
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.url))
+                .setMimeType(MimeTypes.TEXT_VTT)
+                .setLanguage(subtitle.lang)
+                .build()
+        }
+
+        val mediaItem = MediaItem.Builder()
+            .setUri(streamInfo.streamUrl)
+            .setSubtitleConfigurations(subtitleConfigs)
+            .build()
+
+        val mediaSource: MediaSource = when (streamInfo.streamType.lowercase()) {
+            "hls" -> HlsMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+            "dash" -> DashMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+            else -> ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+        }
+
+        player.setMediaSource(mediaSource)
         player.prepare()
         player.play()
-    }
-
-    fun playUrl(url: String) {
-        play(
-            StreamInfo(
-                streamUrl = url,
-                streamType = "mp4",
-                cookies = "",
-                headers = emptyMap()
-            )
-        )
     }
 
     fun pause() {
