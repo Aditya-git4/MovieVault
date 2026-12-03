@@ -1,0 +1,42 @@
+namespace movievault_core {};
+
+dictionary Subtitle {
+    string lang;
+    string url;
+};
+
+dictionary StreamInfo {
+    string stream_url;
+    string stream_type;
+    string cookies;
+    record<string, string> headers;
+    sequence<Subtitle> subtitles;
+    i64 expires_at;
+};
+
+dictionary MovieSummary {
+    string id;
+    string title;
+    string year;
+    string poster_url;
+};
+
+[Error]
+enum ResolveError {
+    "Network",
+    "NotFound",
+    "AuthExpired",
+    "Parse",
+    "Unknown",
+};
+
+interface Resolver {
+    [Throws=ResolveError]
+    constructor();
+
+    [Throws=ResolveError]
+    sequence<MovieSummary> search(string query);
+
+    [Throws=ResolveError]
+    StreamInfo resolve(string subject_id, string quality, string episode);
+};

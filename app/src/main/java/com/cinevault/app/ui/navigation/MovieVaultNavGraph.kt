@@ -1,5 +1,6 @@
 package com.cinevault.app.ui.navigation
 
+import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -17,8 +18,8 @@ object Routes {
     const val DETAIL = "detail/{movieId}"
     const val PLAYER = "player/{movieId}"
 
-    fun detail(movieId: String) = "detail/$movieId"
-    fun player(movieId: String) = "player/$movieId"
+    fun detail(movieId: String) = "detail/${Uri.encode(movieId)}"
+    fun player(movieId: String) = "player/${Uri.encode(movieId)}"
 }
 
 @Composable

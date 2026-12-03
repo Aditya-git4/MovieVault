@@ -6,12 +6,16 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.exoplayer.ExoPlayer
 import com.cinevault.app.domain.repository.LibraryRepository
 import com.cinevault.app.domain.repository.MovieRepository
-import com.cinevault.app.nativebridge.NativeBridge
+import com.cinevault.app.nativebridge.NativeResolverClient
 import com.cinevault.app.player.PlayerController
 import com.cinevault.app.player.StreamSessionHolder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -22,24 +26,48 @@ class PlayerViewModel @Inject constructor(
     private val playerController: PlayerController,
     private val movieRepository: MovieRepository,
     private val libraryRepository: LibraryRepository,
-    private val nativeBridge: NativeBridge,
+    private val nativeResolverClient: NativeResolverClient,
     private val streamSessionHolder: StreamSessionHolder
 ) : ViewModel() {
 
-    private val movieId: String = checkNotNull(savedStateHandle["movieId"])
+    private val movieId: String = savedStateHandle.get<String>("movieId").orEmpty()
+
+    private val _resolveError = MutableStateFlow<String?>(null)
 
     val isBuffering: StateFlow<Boolean> = playerController.isBuffering
-    val errorMessage: StateFlow<String?> = playerController.errorMessage
+    val errorMessage: StateFlow<String?> = combine(
+        playerController.errorMessage,
+        _resolveError
+    ) { playerErr, resolveErr ->
+        resolveErr ?: playerErr
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = null
+    )
 
     fun getPlayer(): ExoPlayer = playerController.getOrCreatePlayer()
 
     fun startPlayback() {
         viewModelScope.launch {
-            val streamInfo = streamSessionHolder.consumePendingStream()
-                ?: withContext(Dispatchers.IO) {
-                    nativeBridge.resolveNative("test_id", "1080p", null)
+            _resolveError.value = null
+            val pending = streamSessionHolder.consumePendingStream()
+            if (pending != null) {
+                playerController.play(pending)
+                return@launch
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                nativeResolverClient.resolve("test_id", "1080p", null)
+            }
+            result
+                .onSuccess { streamInfo ->
+                    playerController.play(streamInfo)
                 }
-            playerController.play(streamInfo)
+                .onFailure { error ->
+                    _resolveError.value =
+                        "Native resolver error: ${error.localizedMessage ?: error::class.simpleName}"
+                }
         }
     }
 
@@ -48,6 +76,7 @@ class PlayerViewModel @Inject constructor(
         val duration = playerController.durationMs()
         playerController.release()
 
+        if (movieId.isBlank()) return
         viewModelScope.launch {
             val movie = movieRepository.getMovieById(movieId)
             libraryRepository.recordWatchHistory(
