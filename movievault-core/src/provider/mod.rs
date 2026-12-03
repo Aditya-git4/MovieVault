@@ -152,7 +152,17 @@ impl MovieBoxProvider {
             .await
             .map_err(ResolveError::from)?;
 
-        parse_stream_info(&val, quality, &self.user_agent).ok_or(ResolveError::NotFound)
+        let info = parse_stream_info(&val, quality, &self.user_agent).ok_or(ResolveError::NotFound)?;
+        println!("RUST DEBUG: Resolved URL: {}", info.stream_url);
+        println!("RUST DEBUG: Cookies: {}", info.cookies);
+        log::info!(
+            "resolve_async: url='{}', type='{}', has_cookies={}, headers={:?}",
+            info.stream_url,
+            info.stream_type,
+            !info.cookies.is_empty(),
+            info.headers.keys().collect::<Vec<_>>()
+        );
+        Ok(info)
     }
 
     async fn ensure_session(&self) -> Result<String, ScraperError> {
@@ -494,27 +504,32 @@ fn parse_stream_info(payload: &Value, requested_quality: &str, user_agent: &str)
             .get("signCookie")
             .and_then(|c| c.as_str())
             .unwrap_or("");
+        let stream_cookie = stream
+            .get("cookie")
+            .or_else(|| stream.get("cookies"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        let data_sign_cookie = data
+            .get("signCookie")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
         let raw_url = stream.get("url").and_then(|u| u.as_str()).unwrap_or("");
 
-        let playable_url = resolve_dash_manifest_from_policy(sign_cookie).or_else(|| {
-            if is_deprecation_notice_url(raw_url) || !raw_url.starts_with("http") {
-                None
-            } else {
-                Some(raw_url.to_string())
-            }
-        });
+        let clean_cookie = normalize_cookie_header(&[sign_cookie, stream_cookie, data_sign_cookie]);
+
+        let playable_url = resolve_dash_manifest_from_policy(&clean_cookie)
+            .or_else(|| resolve_dash_manifest_from_policy(sign_cookie))
+            .or_else(|| {
+                if is_deprecation_notice_url(raw_url) || !raw_url.starts_with("http") {
+                    None
+                } else {
+                    Some(raw_url.to_string())
+                }
+            });
 
         let Some(stream_url) = playable_url else {
             continue;
         };
-
-        let clean_cookie = sign_cookie
-            .trim_end_matches(';')
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
 
         let mut headers = HashMap::new();
         headers.insert("Referer".to_string(), STREAM_REFERER.to_string());
@@ -554,6 +569,23 @@ fn parse_stream_info(payload: &Value, requested_quality: &str, user_agent: &str)
     }
 
     fallback
+}
+
+fn normalize_cookie_header(sources: &[&str]) -> String {
+    let mut seen = HashSet::new();
+    let mut parts = Vec::new();
+    for source in sources {
+        for raw_part in source.split([';', '\n']) {
+            let trimmed = raw_part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    parts.join("; ")
 }
 
 fn parse_subtitles(data: &Value) -> Vec<Subtitle> {
@@ -692,4 +724,63 @@ fn resolve_dash_manifest_from_policy(sign_cookie: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_moviebox_resolution() {
+        let policy_json = r#"{"Statement":[{"Resource":"https://cdn.example.com/dash/98765/*"}]}"#;
+        let cf_b64 = base64::engine::general_purpose::STANDARD
+            .encode(policy_json.as_bytes())
+            .replace('+', "-")
+            .replace('=', "_")
+            .replace('/', "~");
+
+        let sign_cookie = format!(
+            "CloudFront-Policy={cf_b64}; CloudFront-Signature=sig123; CloudFront-Key-Pair-Id=KP456;"
+        );
+
+        let mock_payload = json!({
+            "data": {
+                "title": "Test Movie",
+                "streams": [
+                    {
+                        "id": "1",
+                        "format": "DASH",
+                        "resolutions": "1080,720",
+                        "url": "https://cdn.example.com/fallback.mp4",
+                        "signCookie": sign_cookie
+                    }
+                ],
+                "extCaptions": [
+                    {
+                        "lanName": "English",
+                        "url": "https://cdn.example.com/subs/en.vtt"
+                    }
+                ]
+            }
+        });
+
+        let info = parse_stream_info(&mock_payload, "1080p", "TestUserAgent/1.0")
+            .expect("Expected StreamInfo to resolve");
+
+        assert_eq!(info.stream_url, "https://cdn.example.com/dash/98765/index.mpd");
+        assert_eq!(info.stream_type, "dash");
+        assert!(!info.cookies.is_empty());
+        assert!(info.cookies.contains("CloudFront-Policy="));
+        assert!(info.cookies.contains("CloudFront-Signature=sig123"));
+        assert!(info.cookies.contains("CloudFront-Key-Pair-Id=KP456"));
+        assert_eq!(
+            info.headers.get("Referer").map(String::as_str),
+            Some(STREAM_REFERER)
+        );
+        assert_eq!(
+            info.headers.get("User-Agent").map(String::as_str),
+            Some("TestUserAgent/1.0")
+        );
+        assert_eq!(info.subtitles.len(), 1);
+    }
 }

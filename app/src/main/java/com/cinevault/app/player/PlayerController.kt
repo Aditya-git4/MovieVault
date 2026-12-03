@@ -2,6 +2,8 @@ package com.cinevault.app.player
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -45,7 +47,16 @@ class PlayerController @Inject constructor(
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            _errorMessage.value = error.localizedMessage ?: "Playback error"
+            _isBuffering.value = false
+            val causeMessage = error.cause?.localizedMessage
+            val details = if (!causeMessage.isNullOrBlank()) {
+                "${error.errorCodeName}: ${error.message} ($causeMessage)"
+            } else {
+                "${error.errorCodeName}: ${error.message ?: error.localizedMessage ?: "Playback error"}"
+            }
+            Log.e(TAG, "Player error: $details", error)
+            _errorMessage.value = details
+            Toast.makeText(context, details, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -62,16 +73,23 @@ class PlayerController @Inject constructor(
         _errorMessage.value = null
         val player = getOrCreatePlayer()
 
-        val requestProperties = buildMap {
+        val headers = buildMap {
             putAll(streamInfo.headers)
             if (streamInfo.cookies.isNotBlank()) {
                 put("Cookie", streamInfo.cookies)
             }
         }
 
+        val userAgent = streamInfo.headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+
         val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(requestProperties)
+            .setUserAgent(userAgent)
+            .setDefaultRequestProperties(headers)
             .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(15_000)
 
         val subtitleConfigs = streamInfo.subtitles.map { subtitle ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.url))
@@ -80,16 +98,25 @@ class PlayerController @Inject constructor(
                 .build()
         }
 
-        val mediaItem = MediaItem.Builder()
+        val mediaItemBuilder = MediaItem.Builder()
             .setUri(streamInfo.streamUrl)
             .setSubtitleConfigurations(subtitleConfigs)
-            .build()
+
+        when (streamInfo.streamType.lowercase()) {
+            "dash" -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+            "hls" -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+
+        val mediaItem = mediaItemBuilder.build()
 
         val mediaSource: MediaSource = when (streamInfo.streamType.lowercase()) {
             "hls" -> HlsMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
             "dash" -> DashMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
             else -> ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
         }
+
+        Log.d(TAG, "Playing URL: ${streamInfo.streamUrl}")
+        Log.d(TAG, "Headers: $headers")
 
         player.setMediaSource(mediaSource)
         player.prepare()
@@ -113,5 +140,9 @@ class PlayerController @Inject constructor(
         _isPlaying.value = false
         _isBuffering.value = false
         _errorMessage.value = null
+    }
+
+    companion object {
+        private const val TAG = "MovieVaultPlayer"
     }
 }
