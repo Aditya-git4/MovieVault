@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep Apple OLED Obsidian Base -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="32"
+                android:centerY="24"
+                android:gradientRadius="105"
+                android:type="radial">
+                <item
+                    android:color="#FF162544"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF0B101D"
+                    android:offset="0.52" />
+                <item
+                    android:color="#FF05060A"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bottom-right soft cinema rose glow -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="92"
+                android:centerY="92"
+                android:gradientRadius="68"
+                android:type="radial">
+                <item
+                    android:color="#4DFF375F"
+                    android:offset="0.0" />
+                <item
+                    android:color="#00FF375F"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle vault aperture rings -->
+    <path
+        android:pathData="M54,14 A40,40 0 1,1 53.99,14 Z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#22FFFFFF" />
+    <path
+        android:pathData="M54,22 A32,32 0 1,1 53.99,22 Z"
+        android:strokeWidth="0.7"
+        android:strokeColor="#16FFFFFF" />
+</vector>

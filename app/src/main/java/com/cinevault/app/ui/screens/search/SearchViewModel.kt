@@ -12,8 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
@@ -22,11 +22,25 @@ import javax.inject.Inject
 @HiltViewModel
 class SearchViewModel @Inject constructor(
     private val movieRepository: MovieRepository,
-    private val nativeResolverClient: NativeResolverClient
+    private val nativeResolverClient: NativeResolverClient,
+    private val userTasteStore: com.cinevault.app.data.local.UserTasteStore
 ) : ViewModel() {
+
+    val suggestedQueries: List<String> = listOf(
+        "Inception",
+        "Interstellar",
+        "Dune",
+        "Breaking Bad",
+        "Spider-Man",
+        "Oppenheimer",
+        "Stranger Things",
+        "John Wick"
+    )
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
+
+    private val _retryTrigger = MutableStateFlow(0)
 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
@@ -35,15 +49,17 @@ class SearchViewModel @Inject constructor(
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
     @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
-    val results: StateFlow<List<Movie>> = _query
-        .debounce(350)
+    val results: StateFlow<List<Movie>> = combine(
+        _query.debounce(350),
+        _retryTrigger
+    ) { raw, _ -> raw }
         .flatMapLatest { raw ->
             flow {
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) {
                     _errorMessage.value = null
                     _isLoading.value = false
-                    emit(movieRepository.getMovies().first())
+                    emit(emptyList())
                     return@flow
                 }
 
@@ -53,6 +69,9 @@ class SearchViewModel @Inject constructor(
                 nativeResult
                     .onSuccess { movies ->
                         movieRepository.cacheMovies(movies)
+                        if (movies.isNotEmpty()) {
+                            userTasteStore.recordSearch(trimmed)
+                        }
                         emit(movies)
                     }
                     .onFailure { error ->
@@ -70,5 +89,11 @@ class SearchViewModel @Inject constructor(
 
     fun onQueryChange(newQuery: String) {
         _query.value = newQuery
+    }
+
+    fun retry() {
+        if (_query.value.isNotBlank()) {
+            _retryTrigger.value += 1
+        }
     }
 }
