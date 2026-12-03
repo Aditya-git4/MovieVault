@@ -63,6 +63,29 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+val normalizeUniffiJniLibs by tasks.registering {
+    description = "Renames cargo-ndk libmovievault_core.so outputs to libuniffi_movievault_core.so for UniFFI/JNA."
+    val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs").asFile
+    doLast {
+        jniLibsDir.listFiles()?.filter { it.isDirectory }?.forEach { abiDir ->
+            val src = abiDir.resolve("libmovievault_core.so")
+            val dst = abiDir.resolve("libuniffi_movievault_core.so")
+            if (src.exists()) {
+                if (dst.exists()) {
+                    dst.delete()
+                }
+                check(src.renameTo(dst)) {
+                    "Failed to rename ${src.absolutePath} to ${dst.absolutePath}"
+                }
+            }
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(normalizeUniffiJniLibs)
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
