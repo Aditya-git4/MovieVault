@@ -12,6 +12,13 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new() -> Result<Self, ResolveError> {
+        #[cfg(target_os = "android")]
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("MovieVaultCore"),
+        );
+
         let p = provider::MovieBoxProvider::new()
             .map_err(|e| ResolveError::Unknown(e.to_string()))?;
         Ok(Self { inner: Mutex::new(p) })

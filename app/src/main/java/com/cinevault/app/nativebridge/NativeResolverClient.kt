@@ -1,5 +1,6 @@
 package com.cinevault.app.nativebridge
 
+import com.cinevault.app.domain.model.Movie
 import com.cinevault.app.domain.model.StreamInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -22,6 +23,16 @@ class NativeResolverClient {
     private suspend fun getOrCreateResolver(): Resolver = withContext(Dispatchers.IO) {
         resolver ?: mutex.withLock {
             resolver ?: Resolver().also { resolver = it }
+        }
+    }
+
+    suspend fun search(query: String): Result<List<Movie>> = withContext(Dispatchers.IO) {
+        try {
+            val instance = getOrCreateResolver()
+            val results = instance.search(query).map { it.toDomain() }
+            Result.success(results)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 

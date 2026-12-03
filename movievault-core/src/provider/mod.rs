@@ -14,6 +14,7 @@ use std::sync::{Arc, RwLock};
 const STREAM_REFERER: &str = "https://sportslive.wine";
 
 const HOST_POOL: &[&str] = &[
+    "https://api.moviebox.ph",
     "https://api6.aoneroom.com",
     "https://api5.aoneroom.com",
     "https://api4.aoneroom.com",
@@ -116,12 +117,19 @@ impl MovieBoxProvider {
             "perPage": 15,
             "subjectType": 0
         });
+        log::info!("search_async: query='{}'", query);
         let val = self
             .post("/wefeed-mobile-bff/subject-api/search/v2", &payload)
             .await
-            .map_err(ResolveError::from)?;
+            .map_err(|e| {
+                log::error!("search_async request failed: {e}");
+                ResolveError::from(e)
+            })?;
 
-        Ok(parse_search_results(&val))
+        parse_search_results(&val).map_err(|e| {
+            log::error!("search_async parse failed: {e}");
+            e
+        })
     }
 
     async fn resolve_async(
@@ -294,6 +302,7 @@ impl MovieBoxProvider {
             let idx = (start_idx + i) % HOST_POOL.len();
             let base = HOST_POOL[idx];
             let url = format!("{}{}", base, path_and_query);
+            log::info!("request_hosts: {} {}", method, url);
 
             let headers = build_signed_headers(
                 method,
@@ -321,6 +330,7 @@ impl MovieBoxProvider {
                     let status = resp.status().as_u16();
 
                     if RETRY_STATUS_CODES.contains(&status) {
+                        log::error!("request_hosts: {} returned retryable status {}", url, status);
                         self.active_base_idx
                             .store((idx + 1) % HOST_POOL.len(), Ordering::Relaxed);
                         if status == 429 {
@@ -339,10 +349,14 @@ impl MovieBoxProvider {
 
                     match self.parse_response(resp).await {
                         Ok(val) => return Ok(val),
-                        Err(_) => continue,
+                        Err(e) => {
+                            log::error!("request_hosts: {} parse_response error: {}", url, e);
+                            continue;
+                        }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    log::error!("request_hosts: {} transport error: {}", url, e);
                     self.active_base_idx
                         .store((idx + 1) % HOST_POOL.len(), Ordering::Relaxed);
                     continue;
@@ -355,11 +369,13 @@ impl MovieBoxProvider {
 
     async fn parse_response(&self, resp: Response) -> Result<Value, ScraperError> {
         let status = resp.status();
+        let raw_text = resp.text().await?;
+        log::info!("HTTP {} response body: {}", status.as_u16(), raw_text);
+
         if !status.is_success() {
             return Err(ScraperError::ApiStatus(status.as_u16()));
         }
 
-        let raw_text = resp.text().await?;
         let body_val: Value = serde_json::from_str(&raw_text)?;
 
         if let Some(data) = body_val.get("data") {
@@ -385,12 +401,20 @@ fn parse_season_episode(episode: Option<&str>) -> (usize, usize) {
     (0, 0)
 }
 
-fn parse_search_results(payload: &Value) -> Vec<MovieSummary> {
-    let subjects = payload
+fn parse_search_results(payload: &Value) -> Result<Vec<MovieSummary>, ResolveError> {
+    let results_arr = payload
         .get("data")
         .and_then(|d| d.get("results"))
         .or_else(|| payload.get("results"))
-        .and_then(|r| r.as_array())
+        .and_then(|r| r.as_array());
+
+    if let Some(arr) = results_arr {
+        if arr.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+
+    let subjects = results_arr
         .and_then(|arr| arr.first())
         .and_then(|first| first.get("subjects"))
         .and_then(|s| s.as_array())
@@ -403,10 +427,13 @@ fn parse_search_results(payload: &Value) -> Vec<MovieSummary> {
         });
 
     let Some(list) = subjects else {
-        return Vec::new();
+        return Err(ResolveError::Parse(
+            "Unexpected search response: missing results/list".to_string(),
+        ));
     };
 
-    list.iter()
+    Ok(list
+        .iter()
         .filter_map(|s| {
             let id = s.get("subjectId").or_else(|| s.get("id")).and_then(|v| {
                 v.as_i64()
@@ -446,7 +473,7 @@ fn parse_search_results(payload: &Value) -> Vec<MovieSummary> {
                 poster_url,
             })
         })
-        .collect()
+        .collect())
 }
 
 fn parse_stream_info(payload: &Value, requested_quality: &str, user_agent: &str) -> Option<StreamInfo> {
