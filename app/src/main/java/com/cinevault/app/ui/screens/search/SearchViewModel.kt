@@ -52,6 +52,7 @@ class SearchViewModel @Inject constructor(
                 val nativeResult = nativeResolverClient.search(trimmed)
                 nativeResult
                     .onSuccess { movies ->
+                        movieRepository.cacheMovies(movies)
                         emit(movies)
                     }
                     .onFailure { error ->

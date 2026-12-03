@@ -33,8 +33,19 @@ class PlayerViewModel @Inject constructor(
     private val movieId: String = savedStateHandle.get<String>("movieId").orEmpty()
 
     private val _resolveError = MutableStateFlow<String?>(null)
+    private val _isResolving = MutableStateFlow(false)
 
-    val isBuffering: StateFlow<Boolean> = playerController.isBuffering
+    val isBuffering: StateFlow<Boolean> = combine(
+        playerController.isBuffering,
+        _isResolving
+    ) { buffering, resolving ->
+        buffering || resolving
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = false
+    )
+
     val errorMessage: StateFlow<String?> = combine(
         playerController.errorMessage,
         _resolveError
@@ -57,17 +68,34 @@ class PlayerViewModel @Inject constructor(
                 return@launch
             }
 
-            val result = withContext(Dispatchers.IO) {
-                nativeResolverClient.resolve("test_id", "1080p", null)
+            if (movieId.isBlank()) {
+                _resolveError.value = "Missing movie ID"
+                return@launch
             }
-            result
-                .onSuccess { streamInfo ->
-                    playerController.play(streamInfo)
+
+            _isResolving.value = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val direct = nativeResolverClient.resolve(movieId, "1080p", null)
+                    if (direct.isSuccess) {
+                        direct
+                    } else {
+                        nativeResolverClient.resolve(movieId, "1080p", "1x1").let { tvAttempt ->
+                            if (tvAttempt.isSuccess) tvAttempt else direct
+                        }
+                    }
                 }
-                .onFailure { error ->
-                    _resolveError.value =
-                        "Native resolver error: ${error.localizedMessage ?: error::class.simpleName}"
-                }
+                result
+                    .onSuccess { streamInfo ->
+                        playerController.play(streamInfo)
+                    }
+                    .onFailure { error ->
+                        _resolveError.value =
+                            "Native resolver error: ${error.localizedMessage ?: error::class.simpleName}"
+                    }
+            } finally {
+                _isResolving.value = false
+            }
         }
     }
 

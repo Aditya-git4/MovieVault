@@ -120,13 +120,22 @@ fun DetailScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                val metadataLine = buildList {
+                    if (currentMovie.year > 0) add(currentMovie.year.toString())
+                    if (currentMovie.genre.isNotBlank()) add(currentMovie.genre)
+                    if (currentMovie.durationMinutes > 0) add("${currentMovie.durationMinutes} min")
+                    if (currentMovie.rating > 0.0) add("★ ${currentMovie.rating}")
+                }.joinToString("  •  ")
 
-                Text(
-                    text = "${currentMovie.year}  •  ${currentMovie.genre}  •  ${currentMovie.durationMinutes} min  •  ★ ${currentMovie.rating}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (metadataLine.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = metadataLine,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
@@ -176,21 +185,23 @@ fun DetailScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                if (currentMovie.overview.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(20.dp))
 
-                Text(
-                    text = "Overview",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
+                    Text(
+                        text = "Overview",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
-                Text(
-                    text = currentMovie.overview,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                    Text(
+                        text = currentMovie.overview,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }

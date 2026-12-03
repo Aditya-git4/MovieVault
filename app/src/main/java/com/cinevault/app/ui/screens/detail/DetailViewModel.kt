@@ -53,7 +53,16 @@ class DetailViewModel @Inject constructor(
     init {
         if (movieId.isNotBlank()) {
             viewModelScope.launch {
-                _movie.value = movieRepository.getMovieById(movieId)
+                _movie.value = movieRepository.getMovieById(movieId) ?: Movie(
+                    id = movieId,
+                    title = "Title #$movieId",
+                    year = 0,
+                    posterUrl = "",
+                    overview = "",
+                    genre = "",
+                    durationMinutes = 0,
+                    rating = 0.0
+                )
             }
         }
     }
@@ -75,7 +84,15 @@ class DetailViewModel @Inject constructor(
             _isResolvingStream.value = true
             try {
                 val result = withContext(Dispatchers.IO) {
-                    nativeResolverClient.resolve("test_id", "1080p", null)
+                    val direct = nativeResolverClient.resolve(movieId, "1080p", null)
+                    if (direct.isSuccess) {
+                        direct
+                    } else {
+                        // Retry as Season 1 Episode 1 in case the selected subject is a TV series.
+                        nativeResolverClient.resolve(movieId, "1080p", "1x1").let { tvAttempt ->
+                            if (tvAttempt.isSuccess) tvAttempt else direct
+                        }
+                    }
                 }
                 result
                     .onSuccess { streamInfo ->

@@ -6,11 +6,14 @@ import com.cinevault.app.domain.repository.MovieRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 class FakeMovieRepository @Inject constructor() : MovieRepository {
+
+    private val cachedSearchMovies = ConcurrentHashMap<String, Movie>()
 
     private val movies = listOf(
         Movie(
@@ -111,8 +114,14 @@ class FakeMovieRepository @Inject constructor() : MovieRepository {
             }
         }
 
+    override fun cacheMovies(movies: List<Movie>) {
+        movies.forEach { movie ->
+            cachedSearchMovies[movie.id] = movie
+        }
+    }
+
     override suspend fun getMovieById(id: String): Movie? =
-        movies.find { it.id == id }
+        cachedSearchMovies[id] ?: movies.find { it.id == id }
 
     override suspend fun getStreamInfo(movieId: String): StreamInfo = StreamInfo(
         streamUrl = DEFAULT_TEST_STREAM_URL,
