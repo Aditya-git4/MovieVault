@@ -69,6 +69,7 @@ class PlayerController @Inject constructor(
     private var lastTracks: Tracks = Tracks.EMPTY
     private var desiredTargetHeight: Int = 1080
     private var hasAutoLockedInitialHd: Boolean = false
+    private var lastPreviewCheckedUrl: String? = null
 
     @Volatile
     private var lastKnownPositionMs: Long = 0L
@@ -110,9 +111,15 @@ class PlayerController @Inject constructor(
     private val _streamNeedsRefresh = MutableSharedFlow<Long>(extraBufferCapacity = 1)
     val streamNeedsRefresh: SharedFlow<Long> = _streamNeedsRefresh.asSharedFlow()
 
+    // Emits once per DASH stream URL if ExoPlayer itself reports a ~14:59 / 15:00 preview duration.
+    private val _previewCapDetected = MutableSharedFlow<StreamInfo>(extraBufferCapacity = 1)
+    val previewCapDetected: SharedFlow<StreamInfo> = _previewCapDetected.asSharedFlow()
+
     // Emits when playback reaches the end of the video/episode.
     private val _playbackEnded = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val playbackEnded: SharedFlow<Unit> = _playbackEnded.asSharedFlow()
+
+    fun activeStreamInfo(): StreamInfo? = activeStreamInfo
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -123,14 +130,26 @@ class PlayerController @Inject constructor(
         override fun onPlaybackStateChanged(playbackState: Int) {
             _isBuffering.value = playbackState == Player.STATE_BUFFERING
             updateLastKnownPosition()
+            if (playbackState == Player.STATE_READY) {
+                val durMs = exoPlayer?.duration ?: 0L
+                val stream = activeStreamInfo
+                if (durMs in 885_000L..915_000L &&
+                    stream != null &&
+                    stream.streamType.equals("dash", ignoreCase = true) &&
+                    lastPreviewCheckedUrl != stream.streamUrl
+                ) {
+                    lastPreviewCheckedUrl = stream.streamUrl
+                    _previewCapDetected.tryEmit(stream)
+                }
+            }
             if (playbackState == Player.STATE_ENDED) {
                 _playbackEnded.tryEmit(Unit)
             }
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
-            if (videoSize.height > 0) {
-                _activeResolutionLabel.value = formatHeightBadge(videoSize.height)
+            if (videoSize.height > 0 || videoSize.width > 0) {
+                _activeResolutionLabel.value = formatResolutionBadge(videoSize.width, videoSize.height)
             }
         }
 
@@ -189,8 +208,8 @@ class PlayerController @Inject constructor(
                 .setBufferDurationsMs(
                     /* minBufferMs = */ 30_000,
                     /* maxBufferMs = */ 120_000,
-                    /* bufferForPlaybackMs = */ 2_000,
-                    /* bufferForPlaybackAfterRebufferMs = */ 4_000
+                    /* bufferForPlaybackMs = */ 1_200,
+                    /* bufferForPlaybackAfterRebufferMs = */ 2_500
                 )
                 .build()
 
@@ -413,6 +432,7 @@ class PlayerController @Inject constructor(
         lastTracks = Tracks.EMPTY
         lastKnownPositionMs = 0L
         hasAutoLockedInitialHd = false
+        lastPreviewCheckedUrl = null
         _isPlaying.value = false
         _isBuffering.value = false
         _errorMessage.value = null
@@ -459,32 +479,34 @@ class PlayerController @Inject constructor(
     }
 
     private fun parseVideoTracks(tracks: Tracks) {
-        val bestByHeight = linkedMapOf<Int, VideoQualityOption>()
+        val bestByTier = linkedMapOf<Int, VideoQualityOption>()
         tracks.groups.forEachIndexed { groupIdx, group ->
             if (group.type != C.TRACK_TYPE_VIDEO) return@forEachIndexed
             for (trackIdx in 0 until group.length) {
                 if (!group.isTrackSupported(trackIdx)) continue
                 val format = group.getTrackFormat(trackIdx)
                 val height = format.height
-                if (height <= 0) continue
+                val width = format.width
+                if (height <= 0 && width <= 0) continue
+                val tier = normalizeResolutionTier(width, height)
                 val bitrate = format.bitrate.coerceAtLeast(0)
                 val selected = group.isTrackSelected(trackIdx)
-                val existing = bestByHeight[height]
+                val existing = bestByTier[tier]
                 if (existing == null || selected || (!existing.isSelected && bitrate > existing.bitrate)) {
-                    bestByHeight[height] = VideoQualityOption(
+                    bestByTier[tier] = VideoQualityOption(
                         id = "${groupIdx}_$trackIdx",
                         groupIndex = groupIdx,
                         trackIndex = trackIdx,
-                        height = height,
+                        height = tier,
                         bitrate = bitrate,
-                        label = formatHeightBadge(height),
+                        label = formatResolutionBadge(width, height),
                         isSelected = selected
                     )
                 }
             }
         }
 
-        val sorted = bestByHeight.values.sortedByDescending { it.height }
+        val sorted = bestByTier.values.sortedByDescending { it.height }
         _availableVideoQualities.value = sorted
         sorted.firstOrNull { it.isSelected }?.let { active ->
             _activeResolutionLabel.value = active.label
@@ -591,12 +613,23 @@ class PlayerController @Inject constructor(
         }
     }
 
-    private fun formatHeightBadge(height: Int): String = when {
-        height >= 2160 -> "4K UHD"
-        height >= 1440 -> "1440p QHD"
-        height >= 1080 -> "1080p HD"
-        height >= 720 -> "720p HD"
-        else -> "${height}p"
+    private fun normalizeResolutionTier(width: Int, height: Int): Int = when {
+        width >= 3800 || height >= 2160 -> 2160
+        width >= 2500 || height >= 1440 -> 1440
+        width >= 1800 || height >= 1000 -> 1080
+        width >= 1200 || height >= 700 -> 720
+        width >= 800 || height >= 460 -> 480
+        else -> height.coerceAtLeast(360)
+    }
+
+    private fun formatResolutionBadge(width: Int, height: Int): String = when {
+        width >= 3800 || height >= 2160 -> "4K UHD"
+        width >= 2500 || height >= 1440 -> "1440p QHD"
+        width >= 1800 || height >= 1000 -> "1080p HD"
+        width >= 1200 || height >= 700 -> "720p HD"
+        width >= 800 || height >= 460 -> "480p"
+        height > 0 -> "${height}p"
+        else -> "HD"
     }
 
     private fun detectSubtitleMimeType(url: String): String {

@@ -63,7 +63,7 @@ class FakeMovieRepository @Inject constructor(
             return Result.success(cached)
         }
 
-        val result = nativeResolverClient.search(trimmed)
+        val result = nativeResolverClient.search(trimmed).map { list -> list.distinctBy { it.id } }
         result.onSuccess { movies ->
             cacheMovies(movies)
             if (movies.isNotEmpty()) {

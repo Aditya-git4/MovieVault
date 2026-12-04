@@ -26,6 +26,28 @@ const HOST_POOL: &[&str] = &[
 
 const RETRY_STATUS_CODES: &[u16] = &[403, 406, 407, 429, 500, 502, 503, 504];
 
+#[derive(Debug, Clone)]
+pub struct AudioTrackOption {
+    pub subject_id: String,
+    pub language: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeasonMeta {
+    pub season_number: usize,
+    pub episode_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubjectMetadata {
+    pub subject_id: String,
+    pub title: String,
+    pub is_series: bool,
+    pub seasons: Vec<SeasonMeta>,
+    pub dubs: Vec<AudioTrackOption>,
+}
+
 #[derive(thiserror::Error, Debug)]
 enum ScraperError {
     #[error("Reqwest error: {0}")]
@@ -132,6 +154,23 @@ impl MovieBoxProvider {
         })
     }
 
+    pub fn fetch_subject_metadata(
+        &self,
+        subject_id: &str,
+    ) -> Result<SubjectMetadata, ResolveError> {
+        self.runtime
+            .block_on(self.fetch_subject_metadata_async(subject_id))
+    }
+
+    async fn fetch_subject_metadata_async(
+        &self,
+        subject_id: &str,
+    ) -> Result<SubjectMetadata, ResolveError> {
+        let path = format!("/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}");
+        let val = self.get(&path).await.map_err(ResolveError::from)?;
+        Ok(parse_subject_metadata(subject_id, &val))
+    }
+
     async fn resolve_async(
         &self,
         subject_id: &str,
@@ -140,10 +179,10 @@ impl MovieBoxProvider {
     ) -> Result<StreamInfo, ResolveError> {
         let (se, ep) = parse_season_episode(episode);
         let play_info_path = if se == 0 && ep == 0 {
-            format!("/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}")
+            format!("/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}&isVip=true")
         } else {
             format!(
-                "/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}&se={se}&ep={ep}"
+                "/wefeed-mobile-bff/subject-api/play-info/v2?subjectId={subject_id}&se={se}&ep={ep}&isVip=true"
             )
         };
 
@@ -152,7 +191,31 @@ impl MovieBoxProvider {
             .await
             .map_err(ResolveError::from)?;
 
-        let info = parse_stream_info(&val, quality, &self.user_agent).ok_or(ResolveError::NotFound)?;
+        let mut info = parse_stream_info(&val, quality, &self.user_agent);
+
+        // If play-info/v2 returned a 15-min preview cap or failed, inspect /subject-api/get resourceDetectors for direct full-length CDN MP4 streams.
+        let is_preview_limited = val
+            .get("limited")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || val
+                .get("data")
+                .and_then(|d| d.get("limited"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+        if info.is_none() || is_preview_limited {
+            let get_path = format!("/wefeed-mobile-bff/subject-api/get?subjectId={subject_id}");
+            if let Ok(detail_val) = self.get(&get_path).await {
+                if let Some(detector_stream) =
+                    parse_resource_detector_stream(&detail_val, quality, &self.user_agent)
+                {
+                    info = Some(detector_stream);
+                }
+            }
+        }
+
+        let info = info.ok_or(ResolveError::NotFound)?;
         println!("RUST DEBUG: Resolved URL: {}", info.stream_url);
         println!("RUST DEBUG: Cookies: {}", info.cookies);
         log::info!(
@@ -442,6 +505,7 @@ fn parse_search_results(payload: &Value) -> Result<Vec<MovieSummary>, ResolveErr
         ));
     };
 
+    let mut seen_ids = HashSet::new();
     Ok(list
         .iter()
         .filter_map(|s| {
@@ -450,7 +514,7 @@ fn parse_search_results(payload: &Value) -> Result<Vec<MovieSummary>, ResolveErr
                     .map(|n| n.to_string())
                     .or_else(|| v.as_str().map(|st| st.to_string()))
             })?;
-            if id.is_empty() {
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
                 return None;
             }
             let title = s
@@ -464,9 +528,8 @@ fn parse_search_results(payload: &Value) -> Result<Vec<MovieSummary>, ResolveErr
                 .or_else(|| s.get("year"))
                 .or_else(|| s.get("releaseInfo"))
                 .and_then(|y| y.as_str())
-                .and_then(|raw| raw.get(0..4))
-                .unwrap_or("")
-                .to_string();
+                .map(|raw| raw.chars().take(4).collect::<String>())
+                .unwrap_or_default();
             let poster_url = s
                 .get("cover")
                 .and_then(|c| c.get("url"))
@@ -484,6 +547,218 @@ fn parse_search_results(payload: &Value) -> Result<Vec<MovieSummary>, ResolveErr
             })
         })
         .collect())
+}
+
+pub fn parse_subject_metadata(subject_id: &str, payload: &Value) -> SubjectMetadata {
+    let data = payload.get("data").unwrap_or(payload);
+    let subject = data.get("subject").unwrap_or(data);
+
+    let title = subject
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let subject_type = subject
+        .get("subjectType")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1);
+
+    let seasons = parse_seasons(data);
+    let is_series = subject_type == 2 || seasons.iter().any(|s| s.episode_count > 0);
+    let dubs = parse_dubs(subject_id, data);
+
+    SubjectMetadata {
+        subject_id: subject_id.to_string(),
+        title,
+        is_series,
+        seasons,
+        dubs,
+    }
+}
+
+pub fn parse_dubs(default_subject_id: &str, data: &Value) -> Vec<AudioTrackOption> {
+    let mut options = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let dub_arrays = [
+        data.get("dubs").and_then(|v| v.as_array()),
+        data.get("subject")
+            .and_then(|s| s.get("dubs"))
+            .and_then(|v| v.as_array()),
+        data.get("resource")
+            .and_then(|r| r.get("dubs"))
+            .and_then(|v| v.as_array()),
+    ];
+
+    for arr in dub_arrays.into_iter().flatten() {
+        for item in arr {
+            let sid = item
+                .get("subjectId")
+                .or_else(|| item.get("id"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
+            if sid.is_empty() || !seen_ids.insert(sid.clone()) {
+                continue;
+            }
+            let lan_name = item
+                .get("lanName")
+                .or_else(|| item.get("language"))
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Original")
+                .trim()
+                .to_string();
+            let lan_code = item
+                .get("lanCode")
+                .or_else(|| item.get("lan"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&lan_name)
+                .trim()
+                .to_string();
+
+            options.push(AudioTrackOption {
+                subject_id: sid,
+                language: if lan_code.is_empty() {
+                    lan_name.clone()
+                } else {
+                    lan_code
+                },
+                label: if lan_name.is_empty() {
+                    "Original Audio".to_string()
+                } else {
+                    lan_name
+                },
+            });
+        }
+    }
+
+    if !default_subject_id.is_empty() && seen_ids.insert(default_subject_id.to_string()) {
+        options.insert(
+            0,
+            AudioTrackOption {
+                subject_id: default_subject_id.to_string(),
+                language: "orig".to_string(),
+                label: "Original Audio".to_string(),
+            },
+        );
+    }
+
+    options
+}
+
+pub fn parse_seasons(data: &Value) -> Vec<SeasonMeta> {
+    let seasons_arr = data
+        .get("resource")
+        .and_then(|r| r.get("seasons"))
+        .and_then(|s| s.as_array())
+        .or_else(|| data.get("seasons").and_then(|s| s.as_array()));
+
+    let Some(arr) = seasons_arr else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .filter_map(|item| {
+            let se = item
+                .get("se")
+                .or_else(|| item.get("season"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if se == 0 {
+                return None;
+            }
+            let max_ep = item
+                .get("maxEp")
+                .or_else(|| item.get("epCount"))
+                .or_else(|| item.get("totalEp"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let all_ep_count = item
+                .get("allEp")
+                .and_then(|v| v.as_str())
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|p| p.trim().parse::<usize>().ok())
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            let ep_count = max_ep.max(all_ep_count);
+            if ep_count == 0 {
+                return None;
+            }
+            Some(SeasonMeta {
+                season_number: se,
+                episode_count: ep_count,
+            })
+        })
+        .collect()
+}
+
+fn parse_resource_detector_stream(
+    payload: &Value,
+    requested_quality: &str,
+    user_agent: &str,
+) -> Option<StreamInfo> {
+    let data = payload.get("data").unwrap_or(payload);
+    let detectors = data
+        .get("resourceDetectors")
+        .or_else(|| data.get("resource").and_then(|r| r.get("resourceDetectors")))
+        .and_then(|v| v.as_array())?;
+
+    let target_res = requested_quality
+        .trim()
+        .trim_end_matches(|c: char| !c.is_ascii_digit())
+        .to_string();
+
+    let mut fallback: Option<StreamInfo> = None;
+    for det in detectors {
+        let url = det
+            .get("url")
+            .or_else(|| det.get("playUrl"))
+            .or_else(|| det.get("downloadUrl"))
+            .and_then(|u| u.as_str())
+            .unwrap_or("");
+        if !url.starts_with("http") || is_deprecation_notice_url(url) {
+            continue;
+        }
+        let mut headers = HashMap::new();
+        headers.insert("Referer".to_string(), STREAM_REFERER.to_string());
+        headers.insert("User-Agent".to_string(), user_agent.to_string());
+        let stream_type = detect_stream_type(
+            url,
+            det.get("format").and_then(|f| f.as_str()).unwrap_or("mp4"),
+        );
+        let info = StreamInfo {
+            stream_url: url.to_string(),
+            stream_type,
+            cookies: String::new(),
+            headers,
+            subtitles: parse_subtitles(data),
+            expires_at: 0,
+        };
+        let res_str = det
+            .get("resolution")
+            .or_else(|| det.get("resolutions"))
+            .and_then(|r| {
+                r.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| r.as_i64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+        if !target_res.is_empty() && res_str.contains(&target_res) {
+            return Some(info);
+        }
+        if fallback.is_none() {
+            fallback = Some(info);
+        }
+    }
+    fallback
 }
 
 fn parse_stream_info(payload: &Value, requested_quality: &str, user_agent: &str) -> Option<StreamInfo> {

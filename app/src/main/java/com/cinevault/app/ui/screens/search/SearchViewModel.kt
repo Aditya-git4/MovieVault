@@ -2,45 +2,45 @@ package com.cinevault.app.ui.screens.search
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.cinevault.app.data.local.UserTasteStore
 import com.cinevault.app.domain.model.Movie
 import com.cinevault.app.domain.repository.MovieRepository
 import com.cinevault.app.nativebridge.NativeResolverClient
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
 class SearchViewModel @Inject constructor(
     private val movieRepository: MovieRepository,
     private val nativeResolverClient: NativeResolverClient,
-    private val userTasteStore: com.cinevault.app.data.local.UserTasteStore
+    private val userTasteStore: UserTasteStore
 ) : ViewModel() {
 
     val suggestedQueries: List<String> = listOf(
+        "Avengers",
+        "Venom",
         "Inception",
         "Interstellar",
         "Dune",
         "Breaking Bad",
         "Spider-Man",
-        "Oppenheimer",
         "Stranger Things",
+        "One Piece",
         "John Wick"
     )
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
 
-    private val _retryTrigger = MutableStateFlow(0)
+    private val _results = MutableStateFlow<List<Movie>>(emptyList())
+    val results: StateFlow<List<Movie>> = _results.asStateFlow()
 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
@@ -48,52 +48,91 @@ class SearchViewModel @Inject constructor(
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
-    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
-    val results: StateFlow<List<Movie>> = combine(
-        _query.debounce(350),
-        _retryTrigger
-    ) { raw, _ -> raw }
-        .flatMapLatest { raw ->
-            flow {
-                val trimmed = raw.trim()
-                if (trimmed.isEmpty()) {
-                    _errorMessage.value = null
-                    _isLoading.value = false
-                    emit(emptyList())
-                    return@flow
-                }
-
-                _isLoading.value = true
-                _errorMessage.value = null
-                val nativeResult = nativeResolverClient.search(trimmed)
-                nativeResult
-                    .onSuccess { movies ->
-                        movieRepository.cacheMovies(movies)
-                        if (movies.isNotEmpty()) {
-                            userTasteStore.recordSearch(trimmed)
-                        }
-                        emit(movies)
-                    }
-                    .onFailure { error ->
-                        _errorMessage.value = error.localizedMessage ?: error::class.simpleName ?: "Unknown search error"
-                        emit(emptyList())
-                    }
-                _isLoading.value = false
-            }
-        }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = emptyList()
-        )
+    private var searchJob: Job? = null
 
     fun onQueryChange(newQuery: String) {
         _query.value = newQuery
+        val trimmed = newQuery.trim()
+        searchJob?.cancel()
+
+        if (trimmed.isEmpty()) {
+            _isLoading.value = false
+            _errorMessage.value = null
+            _results.value = emptyList()
+            return
+        }
+
+        // Wait for at least 2 characters while typing to avoid noisy single-letter bursts
+        if (trimmed.length < 2) {
+            _isLoading.value = false
+            _errorMessage.value = null
+            return
+        }
+
+        scheduleSearch(trimmed, debounceMs = 450L)
+    }
+
+    fun selectSuggestion(term: String) {
+        _query.value = term
+        searchJob?.cancel()
+        scheduleSearch(term.trim(), debounceMs = 0L)
+    }
+
+    fun submitSearch() {
+        val trimmed = _query.value.trim()
+        if (trimmed.isEmpty()) return
+        searchJob?.cancel()
+        scheduleSearch(trimmed, debounceMs = 0L)
     }
 
     fun retry() {
-        if (_query.value.isNotBlank()) {
-            _retryTrigger.value += 1
+        submitSearch()
+    }
+
+    fun onMovieTapped(movie: Movie) {
+        userTasteStore.recordTitleInteraction(movie.title)
+    }
+
+    private fun scheduleSearch(term: String, debounceMs: Long) {
+        searchJob = viewModelScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            _isLoading.value = true
+            _errorMessage.value = null
+            try {
+                val nativeResult = nativeResolverClient.search(term)
+                // Only apply result if the user hasn't already changed the query
+                if (_query.value.trim() != term) return@launch
+
+                nativeResult
+                    .onSuccess { rawMovies ->
+                        val uniqueMovies = rawMovies.distinctBy { it.id }
+                        movieRepository.cacheMovies(uniqueMovies)
+                        if (uniqueMovies.isNotEmpty()) {
+                            userTasteStore.recordSearch(term)
+                        }
+                        _results.value = uniqueMovies
+                        _errorMessage.value = null
+                    }
+                    .onFailure { error ->
+                        if (error is CancellationException) throw error
+                        _errorMessage.value = error.localizedMessage
+                            ?: error::class.simpleName
+                            ?: "Unable to search right now"
+                        _results.value = emptyList()
+                    }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (_query.value.trim() == term) {
+                    _errorMessage.value = t.localizedMessage ?: "Search interrupted"
+                }
+            } finally {
+                if (_query.value.trim() == term) {
+                    _isLoading.value = false
+                }
+            }
         }
     }
 }

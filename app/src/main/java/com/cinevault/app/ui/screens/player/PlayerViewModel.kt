@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.exoplayer.ExoPlayer
 import com.cinevault.app.data.local.SeriesProgressStore
+import com.cinevault.app.domain.model.AudioDubOption
+import com.cinevault.app.domain.model.SeasonInfo
+import com.cinevault.app.domain.model.StreamInfo
 import com.cinevault.app.domain.model.Subtitle
 import com.cinevault.app.domain.repository.LibraryRepository
 import com.cinevault.app.domain.repository.MovieRepository
@@ -52,6 +55,18 @@ class PlayerViewModel @Inject constructor(
     private val _activeEpisode = MutableStateFlow<String?>(null)
     val activeEpisode: StateFlow<String?> = _activeEpisode.asStateFlow()
 
+    private val _activeSubjectId = MutableStateFlow(movieId)
+    val activeSubjectId: StateFlow<String> = _activeSubjectId.asStateFlow()
+
+    private val _availableDubs = MutableStateFlow<List<AudioDubOption>>(emptyList())
+    val availableDubs: StateFlow<List<AudioDubOption>> = _availableDubs.asStateFlow()
+
+    private val _seasons = MutableStateFlow<List<SeasonInfo>>(emptyList())
+    val seasons: StateFlow<List<SeasonInfo>> = _seasons.asStateFlow()
+
+    private val _availableStreamQualities = MutableStateFlow<List<String>>(fallbackQualities)
+    val availableStreamQualities: StateFlow<List<String>> = _availableStreamQualities.asStateFlow()
+
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
@@ -61,9 +76,12 @@ class PlayerViewModel @Inject constructor(
     private val _resolveError = MutableStateFlow<String?>(null)
     private val _isResolving = MutableStateFlow(false)
 
+    private var expectedDurationMinutes: Int = 0
     private var consecutiveRefreshFailures = 0
     private var lastHealthyTimestampMs = System.currentTimeMillis()
     private var isRefreshingStream = false
+    private var lastWorkingDashFallback: StreamInfo? = null
+    private var isUpgradingPreview = false
 
     val isPlaying: StateFlow<Boolean> = playerController.isPlaying
     val playbackSpeed: StateFlow<Float> = playerController.playbackSpeed
@@ -97,25 +115,30 @@ class PlayerViewModel @Inject constructor(
     )
 
     init {
-        // Reactive auto-recovery when signed cookies / CDN URL expire (~15 min TTL)
         viewModelScope.launch {
             playerController.streamNeedsRefresh.collect { resumePosMs ->
                 handleAutomaticStreamRefresh(resumePosMs)
             }
         }
 
-        // Show Up Next card automatically when episode finishes
+        viewModelScope.launch {
+            playerController.previewCapDetected.collect { previewStream ->
+                handleRuntimePreviewUpgrade(previewStream)
+            }
+        }
+
         viewModelScope.launch {
             playerController.playbackEnded.collect {
                 val parsed = SeriesProgressStore.parseEpisodeCode(_activeEpisode.value)
                 if (parsed != null) {
                     seriesProgressStore.markEpisodeWatched(movieId, parsed.first, parsed.second)
-                    _showUpNextCard.value = true
+                    if (nextEpisodePair() != null) {
+                        _showUpNextCard.value = true
+                    }
                 }
             }
         }
 
-        // Proactive cookie-expiry monitor + healthy playback resetter
         viewModelScope.launch {
             while (isActive) {
                 delay(15_000)
@@ -125,7 +148,6 @@ class PlayerViewModel @Inject constructor(
                     }
                     val expiryMs = playerController.streamExpiryEpochMs.value
                     val now = System.currentTimeMillis()
-                    // Proactively renew 35s before parsed signed cookie/URL expiry so playback never stalls at 15 min
                     if (expiryMs > now && (expiryMs - now) <= 35_000L && !isRefreshingStream) {
                         handleAutomaticStreamRefresh(playerController.currentPositionMs())
                     }
@@ -147,12 +169,31 @@ class PlayerViewModel @Inject constructor(
     fun selectSubtitle(index: Int) = playerController.selectSubtitle(index)
     fun selectAudioTrack(option: AudioTrackOption) = playerController.selectAudioTrack(option)
 
+    fun activeDubLabel(): String? {
+        val activeId = _activeSubjectId.value
+        return _availableDubs.value.firstOrNull { it.subjectId == activeId }?.label
+    }
+
     fun currentSeasonEpisode(): Pair<Int, Int>? =
         SeriesProgressStore.parseEpisodeCode(_activeEpisode.value)
 
-    fun nextEpisodeLabel(): String? {
+    fun nextEpisodePair(): Pair<Int, Int>? {
         val (s, e) = currentSeasonEpisode() ?: return null
-        return "S$s E${e + 1}"
+        val seasonsList = _seasons.value
+        if (seasonsList.isEmpty()) {
+            return s to (e + 1)
+        }
+        val currentSeason = seasonsList.firstOrNull { it.seasonNumber == s }
+        if (currentSeason != null && e < currentSeason.episodeCount) {
+            return s to (e + 1)
+        }
+        val nextSeason = seasonsList.firstOrNull { it.seasonNumber > s }
+        return nextSeason?.let { it.seasonNumber to 1 }
+    }
+
+    fun nextEpisodeLabel(): String? {
+        val (s, e) = nextEpisodePair() ?: return null
+        return "S$s E$e"
     }
 
     fun dismissUpNextCard() {
@@ -164,12 +205,19 @@ class PlayerViewModel @Inject constructor(
             _resolveError.value = null
             _showUpNextCard.value = false
             val movieMeta = if (movieId.isNotBlank()) movieRepository.getMovieById(movieId) else null
+            expectedDurationMinutes = movieMeta?.durationMinutes ?: 0
 
             val pending = streamSessionHolder.consumePendingSession()
             if (pending != null) {
                 _title.value = pending.title.ifBlank { movieMeta?.title ?: "Now Playing" }
                 _activeQuality.value = pending.quality
                 _activeEpisode.value = pending.episode
+                _activeSubjectId.value = pending.activeSubjectId.ifBlank { movieId }
+                _availableDubs.value = pending.availableDubs
+                _seasons.value = pending.seasons
+                if (pending.expectedDurationMinutes > 0) {
+                    expectedDurationMinutes = pending.expectedDurationMinutes
+                }
                 val resumeMs = computeSavedResumeMs(pending.episode)
                 lastHealthyTimestampMs = System.currentTimeMillis()
                 playerController.play(
@@ -177,20 +225,98 @@ class PlayerViewModel @Inject constructor(
                     startPositionMs = resumeMs,
                     preferredQuality = pending.quality
                 )
+                refreshAvailableStreamQualities()
+                if (_availableDubs.value.size <= 1 || (pending.episode != null && _seasons.value.isEmpty())) {
+                    fetchPlayerMetadataInBackground(_title.value)
+                }
                 return@launch
             }
 
             _title.value = movieMeta?.title ?: "Now Playing"
+            _activeSubjectId.value = movieId
             val seriesState = seriesProgressStore.getState(movieId)
             if (seriesState.isSeries && _activeEpisode.value == null) {
                 _activeEpisode.value = seriesState.currentEpisodeCode
             }
+            fetchPlayerMetadataInBackground(_title.value)
             val resumeMs = computeSavedResumeMs(_activeEpisode.value)
             resolveAndStart(
+                subjectId = _activeSubjectId.value,
                 quality = _activeQuality.value,
                 episode = _activeEpisode.value,
                 resumePositionMs = resumeMs
             )
+        }
+    }
+
+    private fun fetchPlayerMetadataInBackground(fallbackTitle: String) {
+        if (movieId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            nativeResolverClient.getSubjectDetail(movieId, fallbackTitle).onSuccess { detail ->
+                if (_availableDubs.value.size <= 1 && detail.dubs.isNotEmpty()) {
+                    _availableDubs.value = detail.dubs
+                }
+                if (_seasons.value.isEmpty() && detail.seasons.isNotEmpty()) {
+                    _seasons.value = detail.seasons
+                }
+                if (expectedDurationMinutes == 0 && detail.durationMinutes > 0) {
+                    expectedDurationMinutes = detail.durationMinutes
+                }
+            }
+        }
+    }
+
+    /**
+     * Switches to a different MovieBox localized dub (e.g. Hindi, Tamil, Telugu, Original Audio)
+     * seamlessly at the exact current timestamp without leaving fullscreen playback.
+     */
+    fun switchAudioDub(dub: AudioDubOption) {
+        if (dub.subjectId.isBlank() || dub.subjectId == _activeSubjectId.value) return
+        val resumePos = playerController.currentPositionMs()
+        val currentSubIdx = playerController.selectedSubtitleIndex.value
+        val quality = _activeQuality.value
+        val episode = _activeEpisode.value
+
+        viewModelScope.launch {
+            _resolveError.value = null
+            _isResolving.value = true
+            _statusBanner.value = "Switching audio to ${dub.label}..."
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    nativeResolverClient.resolve(
+                        subjectId = dub.subjectId,
+                        quality = quality,
+                        episode = episode,
+                        expectedDurationMinutes = expectedDurationMinutes
+                    )
+                }
+                result
+                    .onSuccess { streamInfo ->
+                        _activeSubjectId.value = dub.subjectId
+                        lastWorkingDashFallback = null
+                        playerController.clearError()
+                        lastHealthyTimestampMs = System.currentTimeMillis()
+                        consecutiveRefreshFailures = 0
+                        playerController.play(
+                            streamInfo = streamInfo,
+                            startPositionMs = resumePos,
+                            subtitleIndex = currentSubIdx,
+                            preferredQuality = quality
+                        )
+                        refreshAvailableStreamQualities()
+                    }
+                    .onFailure { error ->
+                        _statusBanner.value = "${dub.label} audio unavailable"
+                        delay(1_800)
+                        if (errorMessage.value == null && playerController.durationMs() <= 0L) {
+                            _resolveError.value =
+                                "Unable to load ${dub.label} dub: ${error.localizedMessage ?: error::class.simpleName}"
+                        }
+                    }
+            } finally {
+                _isResolving.value = false
+                _statusBanner.value = null
+            }
         }
     }
 
@@ -207,25 +333,36 @@ class PlayerViewModel @Inject constructor(
     fun switchQualityFallback(quality: String) {
         if (quality == _activeQuality.value && errorMessage.value == null) return
         val resumePos = playerController.currentPositionMs()
+        val currentSubIdx = playerController.selectedSubtitleIndex.value
         _activeQuality.value = quality
         viewModelScope.launch {
-            resolveAndStart(
-                quality = quality,
-                episode = _activeEpisode.value,
-                resumePositionMs = resumePos
-            )
+            _statusBanner.value = "Switching to $quality..."
+            try {
+                resolveAndStart(
+                    subjectId = _activeSubjectId.value.ifBlank { movieId },
+                    quality = quality,
+                    episode = _activeEpisode.value,
+                    resumePositionMs = resumePos,
+                    subtitleIndex = currentSubIdx
+                )
+            } finally {
+                if (_statusBanner.value == "Switching to $quality...") {
+                    _statusBanner.value = null
+                }
+            }
         }
     }
 
     fun playNextEpisode() {
-        val (curSeason, curEpisode) = currentSeasonEpisode() ?: (1 to 0)
-        if (curEpisode > 0) {
-            seriesProgressStore.markEpisodeWatched(movieId, curSeason, curEpisode)
+        val current = currentSeasonEpisode()
+        if (current != null) {
+            seriesProgressStore.markEpisodeWatched(movieId, current.first, current.second)
         }
+        val next = nextEpisodePair() ?: return
         playSpecificEpisode(
-            season = curSeason,
-            episode = curEpisode + 1,
-            allowSeasonRollover = true
+            season = next.first,
+            episode = next.second,
+            allowSeasonRollover = _seasons.value.isEmpty()
         )
     }
 
@@ -235,9 +372,9 @@ class PlayerViewModel @Inject constructor(
         allowSeasonRollover: Boolean = false
     ) {
         if (movieId.isBlank()) return
+        val targetSubjectId = _activeSubjectId.value.ifBlank { movieId }
         _showUpNextCard.value = false
         viewModelScope.launch {
-            // Save current episode progress before switching
             persistCurrentProgress()
 
             _resolveError.value = null
@@ -248,12 +385,22 @@ class PlayerViewModel @Inject constructor(
                 var targetEpisode = episode
                 val quality = _activeQuality.value
                 val result = withContext(Dispatchers.IO) {
-                    val primary = nativeResolverClient.resolve(movieId, quality, "${season}x${episode}")
+                    val primary = nativeResolverClient.resolve(
+                        subjectId = targetSubjectId,
+                        quality = quality,
+                        episode = "${season}x${episode}",
+                        expectedDurationMinutes = expectedDurationMinutes
+                    )
                     if (primary.isSuccess || !allowSeasonRollover) {
                         primary
                     } else {
                         val nextSeason = season + 1
-                        nativeResolverClient.resolve(movieId, quality, "${nextSeason}x1").let { rollover ->
+                        nativeResolverClient.resolve(
+                            subjectId = targetSubjectId,
+                            quality = quality,
+                            episode = "${nextSeason}x1",
+                            expectedDurationMinutes = expectedDurationMinutes
+                        ).let { rollover ->
                             if (rollover.isSuccess) {
                                 targetSeason = nextSeason
                                 targetEpisode = 1
@@ -268,6 +415,7 @@ class PlayerViewModel @Inject constructor(
                     .onSuccess { streamInfo ->
                         val epCode = "${targetSeason}x${targetEpisode}"
                         _activeEpisode.value = epCode
+                        lastWorkingDashFallback = null
                         seriesProgressStore.setCurrentEpisode(movieId, targetSeason, targetEpisode)
                         val savedPos = seriesProgressStore.getEpisodePositionMs(movieId, targetSeason, targetEpisode)
                             .takeIf { it > 5_000L } ?: 0L
@@ -278,6 +426,7 @@ class PlayerViewModel @Inject constructor(
                             startPositionMs = savedPos,
                             preferredQuality = quality
                         )
+                        refreshAvailableStreamQualities()
                     }
                     .onFailure { error ->
                         _resolveError.value =
@@ -295,10 +444,52 @@ class PlayerViewModel @Inject constructor(
         val resumePos = playerController.currentPositionMs()
         viewModelScope.launch {
             resolveAndStart(
+                subjectId = _activeSubjectId.value.ifBlank { movieId },
                 quality = _activeQuality.value,
                 episode = _activeEpisode.value,
                 resumePositionMs = resumePos
             )
+        }
+    }
+
+    private suspend fun handleRuntimePreviewUpgrade(previewStream: StreamInfo) {
+        if (isUpgradingPreview || movieId.isBlank()) return
+        // Preserve the working DASH stream as guaranteed fallback before attempting any upgrade
+        lastWorkingDashFallback = previewStream
+        isUpgradingPreview = true
+        try {
+            val targetSubjectId = _activeSubjectId.value.ifBlank { movieId }
+            val quality = _activeQuality.value
+            val episode = _activeEpisode.value
+            val upgraded = withContext(Dispatchers.IO) {
+                nativeResolverClient.upgradePreviewStream(
+                    currentStream = previewStream,
+                    subjectId = targetSubjectId,
+                    quality = quality,
+                    episode = episode,
+                    expectedDurationMinutes = expectedDurationMinutes
+                )
+            }
+            if (upgraded != null && _activeSubjectId.value == targetSubjectId && _activeEpisode.value == episode) {
+                val resumePos = playerController.currentPositionMs()
+                val currentSubIdx = playerController.selectedSubtitleIndex.value
+                _statusBanner.value = "Loaded full-length HD stream"
+                lastHealthyTimestampMs = System.currentTimeMillis()
+                consecutiveRefreshFailures = 0
+                playerController.play(
+                    streamInfo = upgraded,
+                    startPositionMs = resumePos,
+                    subtitleIndex = currentSubIdx,
+                    preferredQuality = quality
+                )
+                refreshAvailableStreamQualities()
+                delay(2_200)
+                if (_statusBanner.value == "Loaded full-length HD stream") {
+                    _statusBanner.value = null
+                }
+            }
+        } finally {
+            isUpgradingPreview = false
         }
     }
 
@@ -313,11 +504,35 @@ class PlayerViewModel @Inject constructor(
         consecutiveRefreshFailures += 1
         _statusBanner.value = "Refreshing stream..."
         try {
+            val targetSubjectId = _activeSubjectId.value.ifBlank { movieId }
             val quality = _activeQuality.value
             val episode = _activeEpisode.value
             val currentSubIdx = playerController.selectedSubtitleIndex.value
+            val activeStream = playerController.activeStreamInfo()
+            val failedOnUpgradedNonDash = activeStream != null &&
+                !activeStream.streamType.equals("dash", ignoreCase = true)
+
+            // Safety net: if an upgraded MP4/HLS stream ever fails, immediately fall back to the proven DASH stream!
             val result = withContext(Dispatchers.IO) {
-                nativeResolverClient.resolve(movieId, quality, episode)
+                if (failedOnUpgradedNonDash) {
+                    val savedDash = lastWorkingDashFallback
+                    if (savedDash != null) {
+                        Result.success(savedDash)
+                    } else {
+                        nativeResolverClient.resolveDashOnly(
+                            subjectId = targetSubjectId,
+                            quality = quality,
+                            episode = episode
+                        )
+                    }
+                } else {
+                    nativeResolverClient.resolve(
+                        subjectId = targetSubjectId,
+                        quality = quality,
+                        episode = episode,
+                        expectedDurationMinutes = expectedDurationMinutes
+                    )
+                }
             }
             result
                 .onSuccess { freshStream ->
@@ -344,11 +559,13 @@ class PlayerViewModel @Inject constructor(
     }
 
     private suspend fun resolveAndStart(
+        subjectId: String,
         quality: String,
         episode: String?,
-        resumePositionMs: Long
+        resumePositionMs: Long,
+        subtitleIndex: Int = -1
     ) {
-        if (movieId.isBlank()) {
+        if (subjectId.isBlank()) {
             _resolveError.value = "Missing movie ID"
             return
         }
@@ -357,11 +574,21 @@ class PlayerViewModel @Inject constructor(
         _isResolving.value = true
         try {
             val result = withContext(Dispatchers.IO) {
-                val direct = nativeResolverClient.resolve(movieId, quality, episode)
+                val direct = nativeResolverClient.resolve(
+                    subjectId = subjectId,
+                    quality = quality,
+                    episode = episode,
+                    expectedDurationMinutes = expectedDurationMinutes
+                )
                 if (direct.isSuccess || episode != null) {
                     direct
                 } else {
-                    nativeResolverClient.resolve(movieId, quality, "1x1").let { tvAttempt ->
+                    nativeResolverClient.resolve(
+                        subjectId = subjectId,
+                        quality = quality,
+                        episode = "1x1",
+                        expectedDurationMinutes = expectedDurationMinutes
+                    ).let { tvAttempt ->
                         if (tvAttempt.isSuccess) {
                             _activeEpisode.value = "1x1"
                             seriesProgressStore.setCurrentEpisode(movieId, 1, 1)
@@ -374,13 +601,16 @@ class PlayerViewModel @Inject constructor(
             }
             result
                 .onSuccess { streamInfo ->
+                    playerController.clearError()
                     lastHealthyTimestampMs = System.currentTimeMillis()
                     consecutiveRefreshFailures = 0
                     playerController.play(
                         streamInfo = streamInfo,
                         startPositionMs = resumePositionMs,
+                        subtitleIndex = subtitleIndex,
                         preferredQuality = quality
                     )
+                    refreshAvailableStreamQualities()
                 }
                 .onFailure { error ->
                     _resolveError.value =
@@ -388,6 +618,18 @@ class PlayerViewModel @Inject constructor(
                 }
         } finally {
             _isResolving.value = false
+        }
+    }
+
+    private fun refreshAvailableStreamQualities() {
+        val sid = _activeSubjectId.value.ifBlank { movieId }
+        val discovered = nativeResolverClient.getAvailableQualities(sid, _activeEpisode.value)
+        _availableStreamQualities.value = if (discovered.size >= 2) {
+            discovered
+        } else if (discovered.size == 1) {
+            (discovered + fallbackQualities).distinct()
+        } else {
+            fallbackQualities
         }
     }
 

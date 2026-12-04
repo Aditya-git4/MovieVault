@@ -23,16 +23,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -66,6 +68,7 @@ import com.cinevault.app.ui.theme.AppleWhite
 import com.cinevault.app.ui.theme.ObsidianBackground
 import com.cinevault.app.ui.theme.TextPrimary
 import com.cinevault.app.ui.theme.TextSecondary
+import java.util.Locale
 
 @Composable
 fun DetailScreen(
@@ -75,18 +78,20 @@ fun DetailScreen(
 ) {
     val context = LocalContext.current
     val movie by viewModel.movie.collectAsStateWithLifecycle()
+    val isLoadingDetails by viewModel.isLoadingDetails.collectAsStateWithLifecycle()
     val isInWatchlist by viewModel.isInWatchlist.collectAsStateWithLifecycle()
     val isResolvingStream by viewModel.isResolvingStream.collectAsStateWithLifecycle()
     val resolvingLabel by viewModel.resolvingLabel.collectAsStateWithLifecycle()
     val selectedQuality by viewModel.selectedQuality.collectAsStateWithLifecycle()
+    val availableDubs by viewModel.availableDubs.collectAsStateWithLifecycle()
+    val selectedDub by viewModel.selectedDub.collectAsStateWithLifecycle()
     val isSeriesMode by viewModel.isSeriesMode.collectAsStateWithLifecycle()
+    val seasons by viewModel.seasons.collectAsStateWithLifecycle()
     val season by viewModel.season.collectAsStateWithLifecycle()
-    val seasonCount by viewModel.seasonCount.collectAsStateWithLifecycle()
     val seriesProgress by viewModel.seriesProgress.collectAsStateWithLifecycle()
     val episodesForSeason by viewModel.episodesForSeason.collectAsStateWithLifecycle()
     val lastPositionMs by viewModel.lastPositionMs.collectAsStateWithLifecycle()
 
-    // Refresh episode progress whenever returning from PlayerScreen
     LaunchedEffect(Unit) {
         viewModel.refreshProgress()
     }
@@ -107,12 +112,8 @@ fun DetailScreen(
                 CircularProgressIndicator(color = TextPrimary)
             }
         } else {
-            val upNextSeason = seriesProgress.currentSeason
-            val upNextEpisode = if (seriesProgress.isWatched(seriesProgress.currentSeason, seriesProgress.currentEpisode)) {
-                seriesProgress.currentEpisode + 1
-            } else {
-                seriesProgress.currentEpisode
-            }
+            val (upNextSeason, upNextEpisode) = viewModel.upNextTarget()
+            val nextEpTarget = viewModel.nextEpisodeAfterCurrent()
 
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(
@@ -165,12 +166,17 @@ fun DetailScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             val metadataLine = buildList {
-                                if (isSeriesMode) add("SERIES / ANIME")
+                                if (isSeriesMode) {
+                                    add(if (seasons.size > 1) "SERIES • ${seasons.size} SEASONS" else "SERIES")
+                                } else {
+                                    add("MOVIE")
+                                }
                                 if (currentMovie.year > 0) add(currentMovie.year.toString())
-                                if (currentMovie.genre.isNotBlank()) add(currentMovie.genre)
                                 if (currentMovie.durationMinutes > 0) add("${currentMovie.durationMinutes} min")
-                                if (currentMovie.rating > 0.0) add("★ ${currentMovie.rating}")
-                                add(selectedQuality)
+                                if (currentMovie.rating > 0.0) {
+                                    add("★ ${String.format(Locale.US, "%.1f", currentMovie.rating)}")
+                                }
+                                selectedDub?.label?.let { add(it) }
                             }.joinToString("  •  ")
 
                             if (metadataLine.isNotEmpty()) {
@@ -182,6 +188,8 @@ fun DetailScreen(
                                         text = metadataLine,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                                     )
                                 }
@@ -192,6 +200,16 @@ fun DetailScreen(
                                 style = MaterialTheme.typography.displaySmall,
                                 color = TextPrimary
                             )
+
+                            if (currentMovie.genre.isNotBlank()) {
+                                Text(
+                                    text = currentMovie.genre,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -202,7 +220,7 @@ fun DetailScreen(
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        // Primary Play / Up Next & Watchlist Actions
+                        // Primary Play / Resume & Watchlist Actions
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -222,7 +240,9 @@ fun DetailScreen(
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text(
                                         text = resolvingLabel ?: "Resolving...",
-                                        style = MaterialTheme.typography.labelLarge
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 } else {
                                     Icon(
@@ -231,12 +251,22 @@ fun DetailScreen(
                                         modifier = Modifier.size(22.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
+                                    val dubBadge = selectedDub?.takeIf { !it.isOriginal }?.label
                                     val playLabel = when {
-                                        isSeriesMode -> "Play S${upNextSeason} E${upNextEpisode}"
-                                        lastPositionMs > 5_000L -> "Resume  •  ${formatMinutes(lastPositionMs)}"
+                                        isSeriesMode -> buildString {
+                                            append("Play S${upNextSeason} E${upNextEpisode}")
+                                            if (dubBadge != null) append(" • $dubBadge")
+                                        }
+                                        lastPositionMs > 5_000L -> "Resume • ${formatMinutes(lastPositionMs)}"
+                                        dubBadge != null -> "Play $dubBadge HD"
                                         else -> "Play HD"
                                     }
-                                    Text(playLabel, style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        text = playLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
 
@@ -261,69 +291,71 @@ fun DetailScreen(
                             }
                         }
 
-                        // Up Next / Next Episode Hero Card for Series & Anime
+                        // Up Next / Next Episode Card (ONLY for real Series / Anime)
                         AnimatedVisibility(
-                            visible = isSeriesMode,
+                            visible = isSeriesMode && seasons.isNotEmpty() && nextEpTarget != null,
                             enter = fadeIn() + expandVertically(),
                             exit = fadeOut() + shrinkVertically()
                         ) {
-                            GlassSurface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(22.dp),
-                                elevated = true
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                            nextEpTarget?.let { (nextS, nextE) ->
+                                GlassSurface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(22.dp),
+                                    elevated = true
                                 ) {
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(16.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text(
-                                            text = "UP NEXT  •  SEASON ${seriesProgress.nextEpisodeSeason}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = AppleBlue
-                                        )
-                                        Text(
-                                            text = "Episode ${seriesProgress.nextEpisodeNumber}",
-                                            style = MaterialTheme.typography.titleLarge,
-                                            color = TextPrimary
-                                        )
-                                        Text(
-                                            text = "Current: S${seriesProgress.currentSeason} E${seriesProgress.currentEpisode}  •  ${seriesProgress.watchedEpisodes.size} watched",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = TextSecondary
-                                        )
-                                    }
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "UP NEXT  •  SEASON $nextS",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = AppleBlue
+                                            )
+                                            Text(
+                                                text = "Episode $nextE",
+                                                style = MaterialTheme.typography.titleLarge,
+                                                color = TextPrimary
+                                            )
+                                            Text(
+                                                text = "Current: S${seriesProgress.currentSeason} E${seriesProgress.currentEpisode}  •  ${seriesProgress.watchedEpisodes.size} watched",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = TextSecondary
+                                            )
+                                        }
 
-                                    Spacer(modifier = Modifier.width(12.dp))
+                                        Spacer(modifier = Modifier.width(12.dp))
 
-                                    AppleGlassButton(
-                                        onClick = { viewModel.resolveAndPlayNextEpisode(onPlayClick) },
-                                        enabled = !isResolvingStream,
-                                        darkTint = true,
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.SkipNext,
-                                            contentDescription = "Next Episode",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        Text(
-                                            text = "Next Ep",
-                                            style = MaterialTheme.typography.labelLarge
-                                        )
+                                        AppleGlassButton(
+                                            onClick = { viewModel.resolveAndPlayNextEpisode(onPlayClick) },
+                                            enabled = !isResolvingStream,
+                                            darkTint = true,
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.SkipNext,
+                                                contentDescription = "Next Episode",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = "Next Ep",
+                                                style = MaterialTheme.typography.labelLarge
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        // Playback Options Glass Panel (Quality + Movie / Series Mode)
+                        // Playback Options Glass Panel (Audio Dubs + HD Quality — no fake Movie/Series toggle!)
                         GlassSurface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(22.dp)
@@ -334,6 +366,60 @@ fun DetailScreen(
                                     .padding(18.dp),
                                 verticalArrangement = Arrangement.spacedBy(16.dp)
                             ) {
+                                // Audio / Localized Dubs Selector (Hindi, Tamil, Telugu, Original, etc.)
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Language,
+                                            contentDescription = null,
+                                            tint = AppleBlue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = if (isLoadingDetails && availableDubs.isEmpty()) {
+                                                "Checking Audio & Dubs..."
+                                            } else {
+                                                "Audio & Dubbed Languages"
+                                            },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = TextSecondary
+                                        )
+                                    }
+
+                                    if (isLoadingDetails && availableDubs.isEmpty()) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            ShimmerGlassBox(
+                                                modifier = Modifier
+                                                    .width(96.dp)
+                                                    .height(34.dp),
+                                                shape = RoundedCornerShape(50)
+                                            )
+                                            ShimmerGlassBox(
+                                                modifier = Modifier
+                                                    .width(80.dp)
+                                                    .height(34.dp),
+                                                shape = RoundedCornerShape(50)
+                                            )
+                                        }
+                                    } else if (availableDubs.isNotEmpty()) {
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            items(availableDubs, key = { it.subjectId }) { dub ->
+                                                GlassFilterChip(
+                                                    label = dub.label,
+                                                    selected = dub.subjectId == selectedDub?.subjectId,
+                                                    onClick = { viewModel.selectDub(dub) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Stream Quality Selector
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(
                                         text = "Stream Quality (HD Preferred)",
@@ -350,32 +436,12 @@ fun DetailScreen(
                                         }
                                     }
                                 }
-
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        text = "Title Format",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = TextSecondary
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        GlassFilterChip(
-                                            label = "Movie",
-                                            selected = !isSeriesMode,
-                                            onClick = { viewModel.setSeriesMode(false) }
-                                        )
-                                        GlassFilterChip(
-                                            label = "Series / Anime",
-                                            selected = isSeriesMode,
-                                            onClick = { viewModel.setSeriesMode(true) }
-                                        )
-                                    }
-                                }
                             }
                         }
 
-                        // Complete Episode Guide Section (Series / Anime)
+                        // Real Episode Guide Section (Shown ONLY when real seasons/episodes exist!)
                         AnimatedVisibility(
-                            visible = isSeriesMode,
+                            visible = isSeriesMode && seasons.isNotEmpty(),
                             enter = fadeIn() + expandVertically(),
                             exit = fadeOut() + shrinkVertically()
                         ) {
@@ -391,37 +457,28 @@ fun DetailScreen(
                                         color = TextPrimary
                                     )
                                     Text(
-                                        text = "Season $season  •  ${episodesForSeason.size} shown",
+                                        text = "Season $season  •  ${episodesForSeason.size} Episodes",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = TextSecondary
                                     )
                                 }
 
-                                // Season Selector Pills
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    items(seasonCount) { idx ->
-                                        val sNum = idx + 1
-                                        GlassFilterChip(
-                                            label = "Season $sNum",
-                                            selected = sNum == season,
-                                            onClick = { viewModel.selectSeason(sNum) }
-                                        )
-                                    }
-                                    item {
-                                        GlassIconButton(
-                                            onClick = viewModel::addSeasonTab,
-                                            icon = Icons.Default.Add,
-                                            contentDescription = "More seasons",
-                                            size = 38.dp,
-                                            iconSize = 18.dp,
-                                            darkTint = false
-                                        )
+                                // Real Season Selector Pills
+                                if (seasons.size > 1) {
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        items(seasons, key = { it.seasonNumber }) { sInfo ->
+                                            GlassFilterChip(
+                                                label = "Season ${sInfo.seasonNumber}",
+                                                selected = sInfo.seasonNumber == season,
+                                                onClick = { viewModel.selectSeason(sInfo.seasonNumber) }
+                                            )
+                                        }
                                     }
                                 }
 
-                                // Episode List Cards
+                                // Real Episode List Cards
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     episodesForSeason.forEach { epItem ->
                                         EpisodeGlassRow(
@@ -436,24 +493,6 @@ fun DetailScreen(
                                             }
                                         )
                                     }
-                                }
-
-                                // Load More Episodes button (great for long anime!)
-                                AppleGlassButton(
-                                    onClick = viewModel::loadMoreEpisodes,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentPadding = PaddingValues(vertical = 12.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Add,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Load More Episodes",
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
                                 }
                             }
                         }
@@ -562,9 +601,12 @@ private fun EpisodeGlassRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Episode ${item.episode}",
+                            text = item.title.ifBlank { "Episode ${item.episode}" },
                             style = MaterialTheme.typography.titleMedium,
-                            color = TextPrimary
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         if (item.isUpNext) {
                             Text(
@@ -575,15 +617,21 @@ private fun EpisodeGlassRow(
                         }
                     }
 
-                    val subtitle = when {
-                        item.isWatched -> "Season ${item.season}  •  Watched"
-                        item.positionMs > 5_000L -> "Season ${item.season}  •  Resume at ${formatMinutes(item.positionMs)}"
-                        else -> "Season ${item.season}  •  Episode ${item.episode}"
-                    }
+                    val subtitle = buildList {
+                        add("Season ${item.season} • Ep ${item.episode}")
+                        if (item.durationSeconds >= 60) add("${item.durationSeconds / 60}m")
+                        when {
+                            item.isWatched -> add("Watched")
+                            item.positionMs > 5_000L -> add("Resume ${formatMinutes(item.positionMs)}")
+                        }
+                    }.joinToString("  •  ")
+
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 

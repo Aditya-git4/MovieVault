@@ -5,7 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.cinevault.app.data.local.SeriesProgressState
 import com.cinevault.app.data.local.SeriesProgressStore
+import com.cinevault.app.domain.model.AudioDubOption
 import com.cinevault.app.domain.model.Movie
+import com.cinevault.app.domain.model.SeasonInfo
 import com.cinevault.app.domain.repository.LibraryRepository
 import com.cinevault.app.domain.repository.MovieRepository
 import com.cinevault.app.nativebridge.NativeResolverClient
@@ -27,6 +29,8 @@ import javax.inject.Inject
 data class EpisodeUiItem(
     val season: Int,
     val episode: Int,
+    val title: String,
+    val durationSeconds: Int,
     val isWatched: Boolean,
     val isUpNext: Boolean,
     val positionMs: Long,
@@ -54,23 +58,29 @@ class DetailViewModel @Inject constructor(
     private val _movie = MutableStateFlow<Movie?>(null)
     val movie: StateFlow<Movie?> = _movie.asStateFlow()
 
+    private val _isLoadingDetails = MutableStateFlow(true)
+    val isLoadingDetails: StateFlow<Boolean> = _isLoadingDetails.asStateFlow()
+
     private val _selectedQuality = MutableStateFlow("1080p")
     val selectedQuality: StateFlow<String> = _selectedQuality.asStateFlow()
 
+    private val _availableDubs = MutableStateFlow<List<AudioDubOption>>(emptyList())
+    val availableDubs: StateFlow<List<AudioDubOption>> = _availableDubs.asStateFlow()
+
+    private val _selectedDub = MutableStateFlow<AudioDubOption?>(null)
+    val selectedDub: StateFlow<AudioDubOption?> = _selectedDub.asStateFlow()
+
     private val _isSeriesMode = MutableStateFlow(false)
     val isSeriesMode: StateFlow<Boolean> = _isSeriesMode.asStateFlow()
+
+    private val _seasons = MutableStateFlow<List<SeasonInfo>>(emptyList())
+    val seasons: StateFlow<List<SeasonInfo>> = _seasons.asStateFlow()
 
     private val _season = MutableStateFlow(1)
     val season: StateFlow<Int> = _season.asStateFlow()
 
     private val _episode = MutableStateFlow(1)
     val episode: StateFlow<Int> = _episode.asStateFlow()
-
-    private val _seasonCount = MutableStateFlow(5)
-    val seasonCount: StateFlow<Int> = _seasonCount.asStateFlow()
-
-    private val _visibleEpisodeCount = MutableStateFlow(12)
-    val visibleEpisodeCount: StateFlow<Int> = _visibleEpisodeCount.asStateFlow()
 
     private val _seriesProgress = MutableStateFlow(SeriesProgressState())
     val seriesProgress: StateFlow<SeriesProgressState> = _seriesProgress.asStateFlow()
@@ -116,26 +126,86 @@ class DetailViewModel @Inject constructor(
 
                 val savedProgress = seriesProgressStore.getState(movieId)
                 _seriesProgress.value = savedProgress
-                _isSeriesMode.value = savedProgress.isSeries
                 _season.value = savedProgress.currentSeason
-                _episode.value = if (savedProgress.isWatched(savedProgress.currentSeason, savedProgress.currentEpisode)) {
-                    savedProgress.currentEpisode + 1
-                } else {
-                    savedProgress.currentEpisode
-                }
-                if (_season.value > _seasonCount.value) {
-                    _seasonCount.value = _season.value + 2
-                }
-                if (_episode.value > _visibleEpisodeCount.value) {
-                    _visibleEpisodeCount.value = ((_episode.value / 12) + 1) * 12
-                }
-                rebuildEpisodeList()
+                _episode.value = savedProgress.currentEpisode
 
-                // Auto-detect if this title is a Series / Anime when not yet classified.
-                if (!savedProgress.isSeries) {
-                    detectIfSeriesInBackground()
+                loadRealSubjectMetadata(loadedMovie)
+            }
+        }
+    }
+
+    private suspend fun loadRealSubjectMetadata(baseMovie: Movie) {
+        _isLoadingDetails.value = true
+        try {
+            val detailResult = nativeResolverClient.getSubjectDetail(
+                subjectId = movieId,
+                fallbackTitle = baseMovie.title
+            )
+            detailResult.onSuccess { detail ->
+                val enriched = baseMovie.copy(
+                    title = detail.title.ifBlank { baseMovie.title },
+                    year = if (detail.year > 0) detail.year else baseMovie.year,
+                    posterUrl = detail.posterUrl.ifBlank { baseMovie.posterUrl },
+                    overview = detail.overview.ifBlank { baseMovie.overview },
+                    genre = detail.genre.ifBlank { baseMovie.genre },
+                    durationMinutes = if (detail.durationMinutes > 0) detail.durationMinutes else baseMovie.durationMinutes,
+                    rating = if (detail.rating > 0.0) detail.rating else baseMovie.rating
+                )
+                _movie.value = enriched
+                movieRepository.cacheMovies(listOf(enriched))
+
+                _availableDubs.value = detail.dubs
+                if (_selectedDub.value == null) {
+                    _selectedDub.value = detail.dubs.firstOrNull { it.subjectId == movieId }
+                        ?: detail.dubs.firstOrNull()
+                }
+
+                // Real series vs movie classification strictly from MovieBox metadata (never falsely toggle a movie!)
+                val hasRealSeasons = detail.seasons.isNotEmpty()
+                val realIsSeries = detail.isSeries && hasRealSeasons
+                _isSeriesMode.value = realIsSeries
+                seriesProgressStore.markAsSeries(movieId, realIsSeries)
+
+                if (realIsSeries) {
+                    _seasons.value = detail.seasons
+                    val validSeasonNumbers = detail.seasons.map { it.seasonNumber }
+                    val saved = seriesProgressStore.getState(movieId)
+                    _seriesProgress.value = saved
+                    val activeSeason = if (saved.currentSeason in validSeasonNumbers) {
+                        saved.currentSeason
+                    } else {
+                        validSeasonNumbers.first()
+                    }
+                    _season.value = activeSeason
+                    val (upNextS, upNextE) = computeNextPlayableEpisode(saved, detail.seasons)
+                    _episode.value = if (upNextS == activeSeason) upNextE else 1
+                    rebuildEpisodeList()
+                } else {
+                    _seasons.value = emptyList()
+                    _episodesForSeason.value = emptyList()
+                }
+            }.onFailure {
+                // Fallback if metadata endpoint temporarily unavailable: keep movie default unless previously confirmed series
+                val saved = seriesProgressStore.getState(movieId)
+                _isSeriesMode.value = false
+                if (_availableDubs.value.isEmpty()) {
+                    val defaultDub = AudioDubOption(
+                        subjectId = movieId,
+                        language = "orig",
+                        label = "Original Audio",
+                        isOriginal = true
+                    )
+                    _availableDubs.value = listOf(defaultDub)
+                    _selectedDub.value = defaultDub
+                }
+                if (saved.isSeries) {
+                    _isSeriesMode.value = true
+                    _seasons.value = listOf(SeasonInfo(seasonNumber = saved.currentSeason, episodeCount = 12))
+                    rebuildEpisodeList()
                 }
             }
+        } finally {
+            _isLoadingDetails.value = false
         }
     }
 
@@ -145,31 +215,11 @@ class DetailViewModel @Inject constructor(
             _lastPositionMs.value = libraryRepository.getLastPositionMs(movieId)
             val savedProgress = seriesProgressStore.getState(movieId)
             _seriesProgress.value = savedProgress
-            if (savedProgress.isSeries) {
-                _isSeriesMode.value = true
-                _season.value = savedProgress.currentSeason
-                _episode.value = if (savedProgress.isWatched(savedProgress.currentSeason, savedProgress.currentEpisode)) {
-                    savedProgress.currentEpisode + 1
-                } else {
-                    savedProgress.currentEpisode
-                }
-            }
-            rebuildEpisodeList()
-        }
-    }
-
-    private fun detectIfSeriesInBackground() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val movieAttempt = nativeResolverClient.resolve(movieId, "720p", null)
-            if (movieAttempt.isFailure) {
-                val seriesAttempt = nativeResolverClient.resolve(movieId, "720p", "1x1")
-                if (seriesAttempt.isSuccess) {
-                    seriesProgressStore.markAsSeries(movieId, true)
-                    val updated = seriesProgressStore.getState(movieId)
-                    _seriesProgress.value = updated
-                    _isSeriesMode.value = true
-                    rebuildEpisodeList()
-                }
+            if (_isSeriesMode.value && _seasons.value.isNotEmpty()) {
+                val (upNextS, upNextE) = computeNextPlayableEpisode(savedProgress, _seasons.value)
+                _season.value = upNextS
+                _episode.value = upNextE
+                rebuildEpisodeList()
             }
         }
     }
@@ -178,32 +228,13 @@ class DetailViewModel @Inject constructor(
         _selectedQuality.value = quality
     }
 
-    fun setSeriesMode(enabled: Boolean) {
-        _isSeriesMode.value = enabled
-        seriesProgressStore.markAsSeries(movieId, enabled)
-        rebuildEpisodeList()
+    fun selectDub(dub: AudioDubOption) {
+        _selectedDub.value = dub
     }
 
-    fun selectSeason(newSeason: Int) {
-        val clamped = newSeason.coerceIn(1, 50)
-        _season.value = clamped
-        if (clamped >= _seasonCount.value) {
-            _seasonCount.value = clamped + 1
-        }
-        _visibleEpisodeCount.value = 12
-        rebuildEpisodeList()
-    }
-
-    fun addSeasonTab() {
-        val next = (_seasonCount.value + 1).coerceAtMost(50)
-        _seasonCount.value = next
-        _season.value = next
-        _visibleEpisodeCount.value = 12
-        rebuildEpisodeList()
-    }
-
-    fun loadMoreEpisodes() {
-        _visibleEpisodeCount.value = (_visibleEpisodeCount.value + 12).coerceAtMost(240)
+    fun selectSeason(seasonNumber: Int) {
+        if (_seasons.value.none { it.seasonNumber == seasonNumber }) return
+        _season.value = seasonNumber
         rebuildEpisodeList()
     }
 
@@ -218,35 +249,61 @@ class DetailViewModel @Inject constructor(
         }
     }
 
+    fun upNextTarget(): Pair<Int, Int> {
+        return computeNextPlayableEpisode(_seriesProgress.value, _seasons.value)
+    }
+
+    fun nextEpisodeAfterCurrent(): Pair<Int, Int>? {
+        val seasonsList = _seasons.value
+        if (seasonsList.isEmpty()) return null
+        val curS = _seriesProgress.value.currentSeason
+        val curE = _seriesProgress.value.currentEpisode
+        val currentSeasonInfo = seasonsList.firstOrNull { it.seasonNumber == curS }
+        if (currentSeasonInfo != null && curE < currentSeasonInfo.episodeCount) {
+            return curS to (curE + 1)
+        }
+        val nextSeasonInfo = seasonsList.firstOrNull { it.seasonNumber > curS }
+        return nextSeasonInfo?.let { it.seasonNumber to 1 }
+    }
+
     fun resolveAndPlay(onResolved: (String) -> Unit) {
-        if (_isSeriesMode.value) {
-            val progress = _seriesProgress.value
-            val targetSeason = progress.currentSeason
-            val targetEpisode = if (progress.isWatched(progress.currentSeason, progress.currentEpisode)) {
-                progress.currentEpisode + 1
-            } else {
-                progress.currentEpisode
-            }
+        if (_isSeriesMode.value && _seasons.value.isNotEmpty()) {
+            val (targetSeason, targetEpisode) = upNextTarget()
             resolveAndPlayEpisode(targetSeason, targetEpisode, onResolved)
             return
         }
 
         if (_isResolvingStream.value || movieId.isBlank()) return
         val quality = _selectedQuality.value
-        val title = _movie.value?.title.orEmpty()
+        val activeDub = _selectedDub.value
+        val targetSubjectId = activeDub?.subjectId?.ifBlank { movieId } ?: movieId
+        val movieMeta = _movie.value
+        val title = movieMeta?.title.orEmpty()
+        val expectedMin = movieMeta?.durationMinutes ?: 0
 
         viewModelScope.launch {
             _isResolvingStream.value = true
-            _resolvingLabel.value = "Resolving $quality..."
+            val dubSuffix = activeDub?.takeIf { !it.isOriginal }?.let { " (${it.label})" }.orEmpty()
+            _resolvingLabel.value = "Resolving $quality$dubSuffix..."
             try {
                 var effectiveEpisode: String? = null
                 val result = withContext(Dispatchers.IO) {
-                    val direct = nativeResolverClient.resolve(movieId, quality, null)
+                    val direct = nativeResolverClient.resolve(
+                        subjectId = targetSubjectId,
+                        quality = quality,
+                        episode = null,
+                        expectedDurationMinutes = expectedMin
+                    )
                     if (direct.isSuccess) {
                         direct
                     } else {
-                        // Retry as Season 1 Episode 1 in case the selected subject is a TV series/anime.
-                        nativeResolverClient.resolve(movieId, quality, "1x1").let { tvAttempt ->
+                        // Only fall back to 1x1 if this title actually failed as a movie
+                        nativeResolverClient.resolve(
+                            subjectId = targetSubjectId,
+                            quality = quality,
+                            episode = "1x1",
+                            expectedDurationMinutes = expectedMin
+                        ).let { tvAttempt ->
                             if (tvAttempt.isSuccess) {
                                 effectiveEpisode = "1x1"
                                 seriesProgressStore.setCurrentEpisode(movieId, 1, 1)
@@ -259,8 +316,11 @@ class DetailViewModel @Inject constructor(
                 }
                 result
                     .onSuccess { streamInfo ->
-                        if (effectiveEpisode != null) {
+                        if (effectiveEpisode != null && !_isSeriesMode.value) {
                             _isSeriesMode.value = true
+                            if (_seasons.value.isEmpty()) {
+                                _seasons.value = listOf(SeasonInfo(seasonNumber = 1, episodeCount = 12))
+                            }
                             _seriesProgress.value = seriesProgressStore.getState(movieId)
                             rebuildEpisodeList()
                         }
@@ -268,13 +328,17 @@ class DetailViewModel @Inject constructor(
                             streamInfo = streamInfo,
                             title = title,
                             quality = quality,
-                            episode = effectiveEpisode
+                            episode = effectiveEpisode,
+                            activeSubjectId = targetSubjectId,
+                            availableDubs = _availableDubs.value,
+                            seasons = _seasons.value,
+                            expectedDurationMinutes = expectedMin
                         )
                         onResolved(movieId)
                     }
                     .onFailure { error ->
                         _errorEvents.tryEmit(
-                            "Native resolver error: ${error.localizedMessage ?: error::class.simpleName}"
+                            "Unable to load stream: ${error.localizedMessage ?: error::class.simpleName}"
                         )
                     }
             } finally {
@@ -285,57 +349,50 @@ class DetailViewModel @Inject constructor(
     }
 
     fun resolveAndPlayNextEpisode(onResolved: (String) -> Unit) {
-        val progress = _seriesProgress.value
-        val nextSeason = progress.currentSeason
-        val nextEpisode = progress.currentEpisode + 1
+        val next = nextEpisodeAfterCurrent()
+        if (next == null) {
+            _errorEvents.tryEmit("You've reached the latest available episode.")
+            return
+        }
         resolveAndPlayEpisode(
-            seasonNum = nextSeason,
-            episodeNum = nextEpisode,
-            onResolved = onResolved,
-            allowSeasonRollover = true
+            seasonNum = next.first,
+            episodeNum = next.second,
+            onResolved = onResolved
         )
     }
 
     fun resolveAndPlayEpisode(
         seasonNum: Int,
         episodeNum: Int,
-        onResolved: (String) -> Unit,
-        allowSeasonRollover: Boolean = false
+        onResolved: (String) -> Unit
     ) {
         if (_isResolvingStream.value || movieId.isBlank()) return
         val quality = _selectedQuality.value
-        val title = _movie.value?.title.orEmpty()
+        val activeDub = _selectedDub.value
+        val targetSubjectId = activeDub?.subjectId?.ifBlank { movieId } ?: movieId
+        val movieMeta = _movie.value
+        val title = movieMeta?.title.orEmpty()
+        val expectedMin = movieMeta?.durationMinutes ?: 0
 
         viewModelScope.launch {
             _isResolvingStream.value = true
-            _resolvingLabel.value = "Loading S${seasonNum} E${episodeNum}..."
+            val dubSuffix = activeDub?.takeIf { !it.isOriginal }?.let { " • ${it.label}" }.orEmpty()
+            _resolvingLabel.value = "Loading S${seasonNum} E${episodeNum}$dubSuffix..."
             try {
-                var resolvedSeason = seasonNum
-                var resolvedEpisode = episodeNum
+                val epCode = "${seasonNum}x${episodeNum}"
                 val result = withContext(Dispatchers.IO) {
-                    val primary = nativeResolverClient.resolve(movieId, quality, "${seasonNum}x${episodeNum}")
-                    if (primary.isSuccess || !allowSeasonRollover) {
-                        primary
-                    } else {
-                        // Roll over to next season Episode 1 if end of current season reached.
-                        val nextSeason = seasonNum + 1
-                        nativeResolverClient.resolve(movieId, quality, "${nextSeason}x1").let { rollover ->
-                            if (rollover.isSuccess) {
-                                resolvedSeason = nextSeason
-                                resolvedEpisode = 1
-                                rollover
-                            } else {
-                                primary
-                            }
-                        }
-                    }
+                    nativeResolverClient.resolve(
+                        subjectId = targetSubjectId,
+                        quality = quality,
+                        episode = epCode,
+                        expectedDurationMinutes = expectedMin
+                    )
                 }
                 result
                     .onSuccess { streamInfo ->
-                        seriesProgressStore.setCurrentEpisode(movieId, resolvedSeason, resolvedEpisode)
-                        _isSeriesMode.value = true
-                        _season.value = resolvedSeason
-                        _episode.value = resolvedEpisode
+                        seriesProgressStore.setCurrentEpisode(movieId, seasonNum, episodeNum)
+                        _season.value = seasonNum
+                        _episode.value = episodeNum
                         _seriesProgress.value = seriesProgressStore.getState(movieId)
                         rebuildEpisodeList()
 
@@ -343,7 +400,11 @@ class DetailViewModel @Inject constructor(
                             streamInfo = streamInfo,
                             title = title,
                             quality = quality,
-                            episode = "${resolvedSeason}x${resolvedEpisode}"
+                            episode = epCode,
+                            activeSubjectId = targetSubjectId,
+                            availableDubs = _availableDubs.value,
+                            seasons = _seasons.value,
+                            expectedDurationMinutes = expectedMin
                         )
                         onResolved(movieId)
                     }
@@ -359,21 +420,49 @@ class DetailViewModel @Inject constructor(
         }
     }
 
+    private fun computeNextPlayableEpisode(
+        progress: SeriesProgressState,
+        seasonsList: List<SeasonInfo>
+    ): Pair<Int, Int> {
+        if (seasonsList.isEmpty()) {
+            return progress.currentSeason to progress.currentEpisode
+        }
+        val firstSeason = seasonsList.first()
+        val curSeasonInfo = seasonsList.firstOrNull { it.seasonNumber == progress.currentSeason }
+            ?: return firstSeason.seasonNumber to 1
+
+        val curEp = progress.currentEpisode.coerceIn(1, curSeasonInfo.episodeCount)
+        if (!progress.isWatched(curSeasonInfo.seasonNumber, curEp)) {
+            return curSeasonInfo.seasonNumber to curEp
+        }
+        if (curEp < curSeasonInfo.episodeCount) {
+            return curSeasonInfo.seasonNumber to (curEp + 1)
+        }
+        val nextSeason = seasonsList.firstOrNull { it.seasonNumber > curSeasonInfo.seasonNumber }
+        return if (nextSeason != null) {
+            nextSeason.seasonNumber to 1
+        } else {
+            curSeasonInfo.seasonNumber to curEp
+        }
+    }
+
     private fun rebuildEpisodeList() {
         val currentSeason = _season.value
-        val count = _visibleEpisodeCount.value
-        val progress = _seriesProgress.value
-        val upNextSeason = progress.currentSeason
-        val upNextEpisode = if (progress.isWatched(progress.currentSeason, progress.currentEpisode)) {
-            progress.currentEpisode + 1
-        } else {
-            progress.currentEpisode
+        val seasonInfo = _seasons.value.firstOrNull { it.seasonNumber == currentSeason } ?: run {
+            _episodesForSeason.value = emptyList()
+            return
         }
+        val progress = _seriesProgress.value
+        val (upNextSeason, upNextEpisode) = computeNextPlayableEpisode(progress, _seasons.value)
+        val detailsByEp = seasonInfo.episodes.associateBy { it.episodeNumber }
 
-        _episodesForSeason.value = (1..count).map { ep ->
+        _episodesForSeason.value = (1..seasonInfo.episodeCount).map { ep ->
+            val meta = detailsByEp[ep]
             EpisodeUiItem(
                 season = currentSeason,
                 episode = ep,
+                title = meta?.title.orEmpty(),
+                durationSeconds = meta?.durationSeconds ?: 0,
                 isWatched = progress.isWatched(currentSeason, ep),
                 isUpNext = currentSeason == upNextSeason && ep == upNextEpisode,
                 positionMs = seriesProgressStore.getEpisodePositionMs(movieId, currentSeason, ep),

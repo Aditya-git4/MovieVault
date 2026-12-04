@@ -1,6 +1,5 @@
 package com.cinevault.app.ui.screens.search
 
-import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -24,9 +23,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
@@ -36,12 +37,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -65,17 +66,11 @@ fun SearchScreen(
     onMovieClick: (String) -> Unit,
     viewModel: SearchViewModel = hiltViewModel()
 ) {
-    val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val query by viewModel.query.collectAsStateWithLifecycle()
     val results by viewModel.results.collectAsStateWithLifecycle()
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
-
-    LaunchedEffect(errorMessage) {
-        errorMessage?.let { msg ->
-            Toast.makeText(context, "Error: $msg", Toast.LENGTH_LONG).show()
-        }
-    }
 
     AmbientGlassBackground {
         Column(
@@ -121,7 +116,7 @@ fun SearchScreen(
                         Box(modifier = Modifier.weight(1f)) {
                             if (query.isEmpty()) {
                                 Text(
-                                    text = "Search movies & shows...",
+                                    text = "Search movies, series & Hindi dubs...",
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = TextSecondary
                                 )
@@ -130,6 +125,13 @@ fun SearchScreen(
                                 value = query,
                                 onValueChange = viewModel::onQueryChange,
                                 singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = {
+                                        keyboardController?.hide()
+                                        viewModel.submitSearch()
+                                    }
+                                ),
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = TextPrimary),
                                 cursorBrush = SolidColor(AppleBlue),
                                 modifier = Modifier.fillMaxWidth()
@@ -155,10 +157,11 @@ fun SearchScreen(
                 }
             }
 
+            val err = errorMessage
             val uiState = when {
-                query.isBlank() -> SearchUiState.EmptyPrompt
+                query.trim().length < 2 && results.isEmpty() && !isLoading -> SearchUiState.EmptyPrompt
                 isLoading -> SearchUiState.Loading
-                errorMessage != null -> SearchUiState.Error(errorMessage!!)
+                err != null -> SearchUiState.Error(err)
                 results.isEmpty() -> SearchUiState.NoResults
                 else -> SearchUiState.Results
             }
@@ -190,7 +193,10 @@ fun SearchScreen(
                                     GlassFilterChip(
                                         label = term,
                                         selected = false,
-                                        onClick = { viewModel.onQueryChange(term) }
+                                        onClick = {
+                                            keyboardController?.hide()
+                                            viewModel.selectSuggestion(term)
+                                        }
                                     )
                                 }
                             }
@@ -301,10 +307,14 @@ fun SearchScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            items(results, key = { it.id }) { movie ->
+                            itemsIndexed(results, key = { idx, movie -> "${movie.id}_$idx" }) { _, movie ->
                                 MoviePosterCard(
                                     movie = movie,
-                                    onClick = { onMovieClick(movie.id) },
+                                    onClick = {
+                                        keyboardController?.hide()
+                                        viewModel.onMovieTapped(movie)
+                                        onMovieClick(movie.id)
+                                    },
                                     modifier = Modifier.animateItem()
                                 )
                             }

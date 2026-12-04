@@ -148,7 +148,11 @@ fun PlayerScreen(
     val availableSubtitles by viewModel.availableSubtitles.collectAsStateWithLifecycle()
     val selectedSubtitleIndex by viewModel.selectedSubtitleIndex.collectAsStateWithLifecycle()
     val availableAudioTracks by viewModel.availableAudioTracks.collectAsStateWithLifecycle()
+    val availableDubs by viewModel.availableDubs.collectAsStateWithLifecycle()
+    val activeSubjectId by viewModel.activeSubjectId.collectAsStateWithLifecycle()
+    val seasons by viewModel.seasons.collectAsStateWithLifecycle()
     val availableVideoQualities by viewModel.availableVideoQualities.collectAsStateWithLifecycle()
+    val availableStreamQualities by viewModel.availableStreamQualities.collectAsStateWithLifecycle()
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
@@ -555,8 +559,10 @@ fun PlayerScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     val resBadge = activeResolutionLabel.ifBlank { activeQuality }
+                    val activeDubName = availableDubs.firstOrNull { it.subjectId == activeSubjectId }?.label
                     val subtitleMeta = buildList {
                         parsedCurEp?.let { add("S${it.first} E${it.second}") }
+                        if (!activeDubName.isNullOrBlank()) add(activeDubName)
                         if (resBadge.isNotBlank()) add(resBadge)
                         if (streamType.isNotBlank()) add(streamType)
                     }.joinToString("  •  ")
@@ -853,12 +859,16 @@ fun PlayerScreen(
                                 )
                             }
 
-                            // Audio / Languages selector
+                            // Audio / Dubbed Languages selector (MovieBox Dubs + In-Stream Tracks)
+                            val activeDub = availableDubs.firstOrNull { it.subjectId == activeSubjectId }
                             val activeAudio = availableAudioTracks.firstOrNull { it.isSelected }
+                            val audioPillLabel = activeDub?.label?.take(12)
+                                ?: activeAudio?.label?.substringBefore(" •")?.take(12)
+                                ?: "Audio"
                             PlayerDockPill(
                                 icon = Icons.Default.Language,
-                                label = activeAudio?.label?.substringBefore(" •")?.take(10) ?: "Audio",
-                                highlighted = availableAudioTracks.size > 1,
+                                label = audioPillLabel,
+                                highlighted = availableDubs.size > 1 || availableAudioTracks.size > 1,
                                 onClick = {
                                     activeSheet = PlayerSheet.AUDIO
                                     interactionCounter++
@@ -1015,7 +1025,7 @@ fun PlayerScreen(
                                 modifier = Modifier.height(210.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                if (availableVideoQualities.isNotEmpty()) {
+                                if (availableVideoQualities.size > 1) {
                                     item {
                                         GlassSheetOptionRow(
                                             label = "Auto (Best HD)",
@@ -1040,10 +1050,21 @@ fun PlayerScreen(
                                         )
                                     }
                                 } else {
-                                    itemsIndexed(viewModel.fallbackQualities) { _, quality ->
+                                    val resolvedSelectedQuality = availableStreamQualities.firstOrNull { q ->
+                                        activeResolutionLabel.isNotBlank() &&
+                                            activeResolutionLabel.startsWith(q, ignoreCase = true)
+                                    } ?: activeQuality
+                                    itemsIndexed(availableStreamQualities) { _, quality ->
+                                        val displayLabel = when (quality) {
+                                            "2160p" -> "4K UHD"
+                                            "1440p" -> "1440p QHD"
+                                            "1080p" -> "1080p HD"
+                                            "720p" -> "720p HD"
+                                            else -> quality
+                                        }
                                         GlassSheetOptionRow(
-                                            label = if (quality == "1080p") "1080p HD" else quality,
-                                            selected = quality == activeQuality,
+                                            label = displayLabel,
+                                            selected = quality.equals(resolvedSelectedQuality, ignoreCase = true),
                                             onClick = {
                                                 viewModel.switchQualityFallback(quality)
                                                 activeSheet = PlayerSheet.NONE
@@ -1057,19 +1078,40 @@ fun PlayerScreen(
 
                         PlayerSheet.AUDIO -> {
                             LazyColumn(
-                                modifier = Modifier.height(210.dp),
+                                modifier = Modifier.height(220.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                if (availableAudioTracks.isEmpty()) {
+                                if (availableDubs.isNotEmpty()) {
                                     item {
                                         Text(
-                                            text = "Default stream audio active",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = TextSecondary,
-                                            modifier = Modifier.padding(10.dp)
+                                            text = "DUBBED RELEASES",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AppleBlue,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         )
                                     }
-                                } else {
+                                    itemsIndexed(availableDubs) { _, dub ->
+                                        GlassSheetOptionRow(
+                                            label = dub.label,
+                                            selected = dub.subjectId == activeSubjectId,
+                                            onClick = {
+                                                viewModel.switchAudioDub(dub)
+                                                activeSheet = PlayerSheet.NONE
+                                                interactionCounter++
+                                            }
+                                        )
+                                    }
+                                }
+
+                                if (availableAudioTracks.size > 1 || (availableDubs.isEmpty() && availableAudioTracks.isNotEmpty())) {
+                                    item {
+                                        Text(
+                                            text = "STREAM TRACKS",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
                                     itemsIndexed(availableAudioTracks) { _, audio ->
                                         GlassSheetOptionRow(
                                             label = audio.label,
@@ -1079,6 +1121,17 @@ fun PlayerScreen(
                                                 activeSheet = PlayerSheet.NONE
                                                 interactionCounter++
                                             }
+                                        )
+                                    }
+                                }
+
+                                if (availableDubs.isEmpty() && availableAudioTracks.isEmpty()) {
+                                    item {
+                                        Text(
+                                            text = "Default stream audio active",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextSecondary,
+                                            modifier = Modifier.padding(10.dp)
                                         )
                                     }
                                 }
@@ -1127,30 +1180,52 @@ fun PlayerScreen(
                         }
 
                         PlayerSheet.EPISODES -> {
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                items(8) { idx ->
-                                    val s = idx + 1
-                                    GlassFilterChip(
-                                        label = "S$s",
-                                        selected = s == drawerSeason,
-                                        onClick = { drawerSeason = s }
+                            val effectiveSeasons = if (seasons.isNotEmpty()) {
+                                seasons
+                            } else {
+                                listOf(
+                                    com.cinevault.app.domain.model.SeasonInfo(
+                                        seasonNumber = parsedCurEp?.first ?: 1,
+                                        episodeCount = 12
                                     )
+                                )
+                            }
+                            val selectedSeasonInfo = effectiveSeasons.firstOrNull { it.seasonNumber == drawerSeason }
+                                ?: effectiveSeasons.first()
+                            val detailsByEp = selectedSeasonInfo.episodes.associateBy { it.episodeNumber }
+
+                            if (effectiveSeasons.size > 1) {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    itemsIndexed(effectiveSeasons) { _, sInfo ->
+                                        GlassFilterChip(
+                                            label = "S${sInfo.seasonNumber}",
+                                            selected = sInfo.seasonNumber == selectedSeasonInfo.seasonNumber,
+                                            onClick = { drawerSeason = sInfo.seasonNumber }
+                                        )
+                                    }
                                 }
                             }
                             LazyColumn(
                                 modifier = Modifier.height(180.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                items(24) { idx ->
+                                items(selectedSeasonInfo.episodeCount) { idx ->
                                     val ep = idx + 1
-                                    val isCurrent = parsedCurEp?.first == drawerSeason && parsedCurEp.second == ep
+                                    val epTitle = detailsByEp[ep]?.title.orEmpty()
+                                    val isCurrent = parsedCurEp?.first == selectedSeasonInfo.seasonNumber &&
+                                        parsedCurEp.second == ep
+                                    val label = if (epTitle.isNotBlank()) {
+                                        "E$ep • $epTitle"
+                                    } else {
+                                        "Season ${selectedSeasonInfo.seasonNumber} • Episode $ep"
+                                    }
                                     GlassSheetOptionRow(
-                                        label = "Season $drawerSeason • Episode $ep",
+                                        label = label,
                                         selected = isCurrent,
                                         onClick = {
-                                            viewModel.playSpecificEpisode(drawerSeason, ep)
+                                            viewModel.playSpecificEpisode(selectedSeasonInfo.seasonNumber, ep)
                                             activeSheet = PlayerSheet.NONE
                                             interactionCounter++
                                         }

@@ -25,7 +25,10 @@ impl Resolver {
     }
 
     pub fn search(&self, query: String) -> Result<Vec<MovieSummary>, ResolveError> {
-        self.inner.lock().unwrap().search(&query)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .search(&query)
     }
 
     pub fn resolve(
@@ -34,6 +37,9 @@ impl Resolver {
         quality: String,
         episode: String,
     ) -> Result<StreamInfo, ResolveError> {
-        self.inner.lock().unwrap().resolve(&subject_id, &quality, Some(episode.as_str()))
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve(&subject_id, &quality, Some(episode.as_str()))
     }
 }
